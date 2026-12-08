@@ -500,14 +500,57 @@ struct RootView: View {
     /// only be a wall for a reorder to bump into.
     private var sidebar: some View {
         VStack(spacing: 0) {
+            #if os(macOS)
             List(selection: Binding(get: { model.mailbox },
                                     set: { model.navigate(to: $0) })) {
+                railRows
+            }
+            #else
+            // No selection binding on the phone. A collapsed split view
+            // writes nil into it whenever it decides the sidebar's row is no
+            // longer selected, and nil here means "no mailbox" — which sent
+            // whatever you'd just picked back to the first page. The rows are
+            // buttons instead (see `railButton`).
+            List {
+                railRows
+            }
+            #endif
+            Hairline()
+            footer
+        }
+        .scrollContentBackground(.hidden)
+        .background(CWT.paperWarm)
+        .font(CWT.body)
+        .environment(\.railExpanded, sidebarExpanded)
+        .navigationTitle("Spoon Email")
+        #if os(macOS)
+        .navigationSplitViewColumnWidth(sidebarExpanded ? RailWidth.expanded : RailWidth.collapsed)
+        #endif
+    }
+
+    /// Go to a mailbox from the rail. On the phone that also means leaving
+    /// the rail for the mail, which the list's selection used to do for us.
+    private func pick(_ box: MailboxFilter?) {
+        model.navigate(to: box)
+        #if !os(macOS)
+        if compactColumn == .detail {
+            // Already "on" the detail as far as the binding knows; step off
+            // it first so the change below is one the split view acts on.
+            compactColumn = .sidebar
+            Task { @MainActor in compactColumn = .detail }
+        } else {
+            compactColumn = .detail
+        }
+        #endif
+    }
+
+    @ViewBuilder private var railRows: some View {
                 Section {
                     // The way home, for anyone who doesn't reach for Escape.
                     // Untagged, so the list can't select it — the board's
                     // "selection" is the absence of a mailbox.
                     Button {
-                        model.navigate(to: nil)
+                        pick(nil)
                     } label: {
                         RailIcon("All Mailboxes", systemImage: "rectangle.split.3x1")
                     }
@@ -520,7 +563,11 @@ struct RootView: View {
                         RailIcon(item.title,
                                  systemImage: item.systemImage,
                                  badge: item == .open ? model.openUnreadCount : 0)
+                            #if os(macOS)
                             .tag(item.filter)
+                            #else
+                            .railButton(item.filter, current: model.mailbox, pick: pick)
+                            #endif
                             .contextMenu {
                                 Toggle("Show in Main View", isOn: Binding(
                                     get: { order.isOnBoard(item) },
@@ -538,6 +585,8 @@ struct RootView: View {
                 }
                 AccountsSection(store: model.accountStore,
                                 order: order,
+                                current: model.mailbox,
+                                pick: pick,
                                 accountColor: model.accountColor,
                                 addAccount: model.addAccount,
                                 showClientSetup: { model.showClientSetup = true },
@@ -545,18 +594,6 @@ struct RootView: View {
                                 setDefaultCompose: model.setDefaultComposeAccount,
                                 setColor: model.setAccountColor,
                                 reconnect: model.reconnect)
-            }
-            Hairline()
-            footer
-        }
-        .scrollContentBackground(.hidden)
-        .background(CWT.paperWarm)
-        .font(CWT.body)
-        .environment(\.railExpanded, sidebarExpanded)
-        .navigationTitle("Spoon Email")
-        #if os(macOS)
-        .navigationSplitViewColumnWidth(sidebarExpanded ? RailWidth.expanded : RailWidth.collapsed)
-        #endif
     }
 
 
@@ -650,6 +687,10 @@ struct UndoToast: View {
 struct AccountsSection: View {
     @ObservedObject var store: AccountStore
     @ObservedObject var order: SidebarOrder
+    /// The mailbox on screen, and how to go to another — the phone's rows
+    /// are buttons rather than list selections.
+    let current: MailboxFilter?
+    let pick: (MailboxFilter?) -> Void
     let accountColor: (String) -> Color
     let addAccount: () -> Void
     let showClientSetup: () -> Void
@@ -677,7 +718,11 @@ struct AccountsSection: View {
                          trailingSymbol: broken ? "exclamationmark.triangle.fill"
                                        : account.id == defaultComposeId ? "square.and.pencil" : nil,
                          trailingTint: broken ? .orange : nil)
+                #if os(macOS)
                 .tag(MailboxFilter.account(account.id))
+                #else
+                .railButton(.account(account.id), current: current, pick: pick)
+                #endif
                 .contextMenu {
                     if broken {
                         Button {
@@ -760,3 +805,21 @@ struct AccountsSection: View {
         }
     }
 }
+
+#if !os(macOS)
+extension View {
+    /// A rail row on the phone: tap to go to its mailbox, marked while it's
+    /// the one on screen.
+    func railButton(_ filter: MailboxFilter, current: MailboxFilter?,
+                    pick: @escaping (MailboxFilter?) -> Void) -> some View {
+        Button {
+            pick(filter)
+        } label: {
+            self.frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .listRowBackground(current == filter ? CWT.selection : Color.clear)
+    }
+}
+#endif
