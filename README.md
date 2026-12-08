@@ -10,6 +10,7 @@ Multiple Gmail accounts, one unified inbox. No calendar, no AI.
 - Multiple Gmail accounts → unified inbox, with a multi-column board view
 - Keyboard-first triage: `j`/`k`, `e` archive, `r` reply, `c` compose, `⌘K` command palette
 - Split inbox tabs (Important / Newsletters / Updates / Other) via Gmail categories
+- Starred mailbox: every starred thread across accounts, in the inbox or archived
 - Send later + undo send
 - Instant local full-text search (FTS5) with Gmail server-search fallback
 - One-click unsubscribe, block sender/domain, collapse quoted trails

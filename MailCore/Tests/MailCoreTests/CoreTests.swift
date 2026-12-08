@@ -691,6 +691,42 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(afterOpen, ["archivedSent"], "Open threads must not show as archived")
     }
 
+    /// Starred = every starred thread, in the inbox or out of it — but not
+    /// trash or spam.
+    func testStarredMailbox() async throws {
+        let db = try AppDatabase.inMemory()
+        try await db.writer.write { db in
+            try Account(id: "acc1", email: "me@example.com").insert(db)
+        }
+        let engine = SyncEngine(db: db, tokens: TokenManager(
+            config: GoogleOAuthConfig(clientID: "x.apps.googleusercontent.com")))
+
+        func gThread(id: String, labels: [String]) throws -> GThread {
+            let labelJSON = labels.map { "\"\($0)\"" }.joined(separator: ",")
+            let json: String = """
+            {"id":"\(id)","messages":[
+              {"id":"m_\(id)","threadId":"\(id)","labelIds":[\(labelJSON)],"snippet":"s",
+               "internalDate":"1700000000000",
+               "payload":{"partId":"","mimeType":"text/plain",
+                          "headers":[{"name":"From","value":"a@example.com"},
+                                     {"name":"Subject","value":"\(id)"}],
+                          "body":{"size":0}}}]}
+            """
+            return try JSONDecoder().decode(GThread.self, from: Data(json.utf8))
+        }
+
+        try await engine.store(gThread: gThread(id: "starredInbox", labels: ["INBOX", "STARRED"]), accountId: "acc1")
+        try await engine.store(gThread: gThread(id: "starredArchived", labels: ["STARRED"]), accountId: "acc1")
+        try await engine.store(gThread: gThread(id: "plain", labels: ["INBOX", "IMPORTANT"]), accountId: "acc1")
+        try await engine.store(gThread: gThread(id: "starredTrash", labels: ["TRASH", "STARRED"]), accountId: "acc1")
+        try await engine.store(gThread: gThread(id: "starredSpam", labels: ["SPAM", "STARRED"]), accountId: "acc1")
+
+        let ids = try await db.writer.read { db in
+            try MailboxFilter.starred.fetch(db).map(\.id)
+        }.sorted()
+        XCTAssertEqual(ids, ["starredArchived", "starredInbox"])
+    }
+
     /// Sending an edited draft deletes it from Gmail, but the history feed
     /// doesn't report that — the local purge has to clear the DRAFT badge,
     /// the Drafts mailbox row, and (for a standalone draft) the thread shell.

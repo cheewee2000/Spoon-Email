@@ -468,7 +468,8 @@ struct RootView: View {
         })
         let boxes: [(String, MailboxFilter, String)] = [
             ("Go to Unified Inbox", .unified, "tray.full"),
-            ("Go to Important", .important, "star"),
+            ("Go to Important", .important, "flag"),
+            ("Go to Starred", .starred, "star"),
             ("Go to Newsletters", .newsletters, "newspaper"),
             ("Go to Updates", .updates, "bell"),
             ("Go to Other", .other, "tray"),

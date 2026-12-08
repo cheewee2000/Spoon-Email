@@ -343,6 +343,10 @@ public final class AppDatabase: Sendable {
             // account's every thread (5s on 500k) to learn there are none.
             try db.execute(sql: "CREATE INDEX index_thread_cid_unrepaired ON thread(accountId) WHERE cidRepaired = 0")
         }
+        m.registerMigration("v19") { db in
+            // The Starred mailbox: a handful of threads out of all of them.
+            try db.execute(sql: "CREATE INDEX index_thread_starred_date ON thread(lastDate) WHERE isStarred = 1")
+        }
         return m
     }
 }

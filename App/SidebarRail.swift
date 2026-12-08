@@ -6,7 +6,7 @@ import MailCore
 /// A built-in mailbox as it appears in the rail. The raw value is what gets
 /// persisted in the saved order, so don't rename cases.
 enum SidebarItem: String, CaseIterable, Identifiable {
-    case unified, important, newsletters, updates, other
+    case unified, important, starred, newsletters, updates, other
     case open, drafts, sent, archived, blocked, spam
 
     var id: String { rawValue }
@@ -15,6 +15,7 @@ enum SidebarItem: String, CaseIterable, Identifiable {
         switch self {
         case .unified: "Unified"
         case .important: "Important"
+        case .starred: "Starred"
         case .newsletters: "Newsletters"
         case .updates: "Updates"
         case .other: "Other"
@@ -30,7 +31,9 @@ enum SidebarItem: String, CaseIterable, Identifiable {
     var systemImage: String {
         switch self {
         case .unified: "tray.full"
-        case .important: "star"
+        // The star belongs to Starred; Important is the inbox's top slice.
+        case .important: "flag"
+        case .starred: "star"
         case .newsletters: "newspaper"
         case .updates: "bell"
         case .other: "tray"
@@ -47,6 +50,7 @@ enum SidebarItem: String, CaseIterable, Identifiable {
         switch self {
         case .unified: .unified
         case .important: .important
+        case .starred: .starred
         case .newsletters: .newsletters
         case .updates: .updates
         case .other: .other
@@ -88,6 +92,13 @@ final class SidebarOrder: ObservableObject {
         let saved = defaults.stringArray(forKey: itemsKey) ?? []
         let known = saved.compactMap(SidebarItem.init(rawValue:))
         items = known + SidebarItem.allCases.filter { !known.contains($0) }
+        // Starred arrived after orders were being saved; rather than fall to
+        // the end like other newcomers, it starts beside Important.
+        if !saved.isEmpty, !saved.contains(SidebarItem.starred.rawValue),
+           let at = items.firstIndex(of: .important) {
+            items.removeAll { $0 == .starred }
+            items.insert(.starred, at: min(at + 1, items.count))
+        }
         accountIds = defaults.stringArray(forKey: accountsKey) ?? []
         hidden = Set((defaults.stringArray(forKey: hiddenKey) ?? [])
             .compactMap(SidebarItem.init(rawValue:)))

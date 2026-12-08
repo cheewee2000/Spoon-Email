@@ -4,6 +4,7 @@ import GRDB
 public enum MailboxFilter: Hashable, Sendable {
     case unified
     case important
+    case starred
     case newsletters
     case updates
     case other
@@ -19,6 +20,7 @@ public enum MailboxFilter: Hashable, Sendable {
         switch self {
         case .unified: return "Unified"
         case .important: return "Important"
+        case .starred: return "Starred"
         case .newsletters: return "Newsletters"
         case .updates: return "Updates"
         case .other: return "Other"
@@ -72,6 +74,22 @@ public enum MailboxFilter: Hashable, Sendable {
             return try MailThread.fetchAll(
                 db, sql: "SELECT t.* \(unifiedJoin) WHERE \(unifiedWhere) AND +t.category = ? AND t.isOpen = 0 \(order)",
                 arguments: [cat])
+        case .starred:
+            // Every thread carrying a star, wherever it lives — inbox,
+            // archive, Open, any account. Important is a slice of the inbox
+            // (a star is only one of the ways in, and archiving takes a
+            // thread out); this is the list of what you starred. Trash and
+            // spam stay out, as in Gmail. Walks the partial index from v19.
+            return try MailThread.fetchAll(db, sql: """
+                SELECT t.* FROM thread t
+                WHERE t.isStarred = 1
+                AND NOT EXISTS (
+                    SELECT 1 FROM thread_label x
+                    WHERE x.accountId = t.accountId AND x.threadId = t.id
+                      AND x.labelId IN (?, ?)
+                )
+                \(order)
+                """, arguments: [GmailLabels.trash, GmailLabels.spam])
         case .open:
             return try MailThread.fetchAll(
                 db, sql: "SELECT t.* FROM thread t WHERE t.isOpen = 1 \(order)")
