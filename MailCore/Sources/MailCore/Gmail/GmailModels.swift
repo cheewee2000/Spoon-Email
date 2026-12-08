@@ -275,11 +275,16 @@ public enum MimeParser {
 // MARK: - Split-inbox category
 
 public enum ThreadCategory {
-    /// Precedence: personal/starred/important → important, then promotions,
-    /// updates, social/forums. Uncategorized mail counts as important.
+    /// Precedence: personal/important → important, then promotions, updates,
+    /// social/forums. Uncategorized mail counts as important.
+    ///
+    /// STARRED is deliberately not here. It used to pull a thread into
+    /// Important, so starring a newsletter moved it out of Newsletters —
+    /// which is the opposite of what a star is for now that Starred is its
+    /// own mailbox (`MailboxFilter.starred`, read off `isStarred`). A star
+    /// marks a thread; it no longer moves it between the split tabs.
     public static func derive(from labelIds: Set<String>) -> String {
         if labelIds.contains(GmailLabels.categoryPersonal)
-            || labelIds.contains(GmailLabels.starred)
             || labelIds.contains(GmailLabels.important) {
             return "important"
         }

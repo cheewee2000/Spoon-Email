@@ -280,7 +280,10 @@ final class CoreTests: XCTestCase {
 
     func testCategoryPrecedence() {
         XCTAssertEqual(ThreadCategory.derive(from: ["INBOX", "CATEGORY_PERSONAL"]), "important")
-        XCTAssertEqual(ThreadCategory.derive(from: ["INBOX", "CATEGORY_PROMOTIONS", "STARRED"]), "important")
+        // A star no longer drags a thread into Important — it keeps its own
+        // category and shows up in the Starred mailbox instead.
+        XCTAssertEqual(ThreadCategory.derive(from: ["INBOX", "CATEGORY_PROMOTIONS", "STARRED"]), "newsletters")
+        XCTAssertEqual(ThreadCategory.derive(from: ["INBOX", "STARRED"]), "important")
         XCTAssertEqual(ThreadCategory.derive(from: ["INBOX", "CATEGORY_PROMOTIONS"]), "newsletters")
         XCTAssertEqual(ThreadCategory.derive(from: ["INBOX", "CATEGORY_UPDATES"]), "updates")
         XCTAssertEqual(ThreadCategory.derive(from: ["INBOX", "CATEGORY_SOCIAL"]), "other")
