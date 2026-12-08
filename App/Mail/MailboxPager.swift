@@ -32,15 +32,48 @@ struct MailboxPager: View {
 
     private var items: [SidebarItem] { order.boardItems }
 
-    /// `model.mailbox` starts nil and the rail can point at a mailbox that's
-    /// been hidden from the board, so fall back rather than showing nothing.
-    private var current: SidebarItem {
-        items.first { $0.filter == model.mailbox } ?? items.first ?? .unified
+    /// What's on screen: one of the board's pages, or a mailbox the rail
+    /// reached that isn't among them.
+    private struct Page {
+        let filter: MailboxFilter
+        let title: String
+        let systemImage: String
     }
 
-    private var index: Int { items.firstIndex(of: current) ?? 0 }
-    private var previousItem: SidebarItem? { index > 0 ? items[index - 1] : nil }
-    private var nextItem: SidebarItem? { index + 1 < items.count ? items[index + 1] : nil }
+    /// `model.mailbox` starts nil, so fall back to the first page. The rail
+    /// can also point somewhere the pages don't go — an account, or a mailbox
+    /// hidden from the main view (Spam and Blocked start out that way) — and
+    /// that mailbox is shown on its own, a step to the left of the pages.
+    private var current: Page {
+        if let item = boardItem ?? (model.mailbox == nil ? items.first ?? .unified : nil) {
+            return Page(filter: item.filter, title: item.title, systemImage: item.systemImage)
+        }
+        let box = model.mailbox ?? .unified
+        if let item = SidebarItem.allCases.first(where: { $0.filter == box }) {
+            return Page(filter: box, title: item.title, systemImage: item.systemImage)
+        }
+        var title = box.title
+        if case .account(let id) = box {
+            title = model.accountStore.accounts.first { $0.id == id }?.email ?? "Account"
+        }
+        return Page(filter: box, title: title, systemImage: "person.circle")
+    }
+
+    /// The board page `model.mailbox` names, if it names one.
+    private var boardItem: SidebarItem? { items.first { $0.filter == model.mailbox } }
+    /// Where the current page sits among the board's; nil off the board.
+    private var index: Int? {
+        if let boardItem { return items.firstIndex(of: boardItem) }
+        return model.mailbox == nil && !items.isEmpty ? 0 : nil
+    }
+    private var previousItem: SidebarItem? {
+        guard let index, index > 0 else { return nil }
+        return items[index - 1]
+    }
+    private var nextItem: SidebarItem? {
+        guard let index else { return items.first }
+        return index + 1 < items.count ? items[index + 1] : nil
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -81,7 +114,7 @@ struct MailboxPager: View {
             ThreadReader(list: readerList)
         }
         .overlay {
-            if items.isEmpty {
+            if items.isEmpty, model.mailbox == nil {
                 EmptyState(title: "No mailboxes", systemImage: "rectangle.split.3x1",
                            detail: "Long-press a mailbox in the sidebar to show it here.")
             }
@@ -124,7 +157,7 @@ struct MailboxPager: View {
             Text(current.title)
                 .font(CWT.font(15, bold: true))
                 .lineLimit(1)
-            if current == .open, model.openUnreadCount > 0 {
+            if current.filter == .open, model.openUnreadCount > 0 {
                 Tag(text: "\(model.openUnreadCount)")
             }
         }
@@ -162,7 +195,7 @@ struct MailboxPager: View {
         HStack(spacing: 5) {
             ForEach(items) { item in
                 Rectangle()
-                    .fill(item == current ? CWT.ink : CWT.hairline)
+                    .fill(item.filter == current.filter ? CWT.ink : CWT.hairline)
                     .frame(width: 5, height: 5)
             }
         }
@@ -172,11 +205,11 @@ struct MailboxPager: View {
 
     private var page: some View {
         ZStack {
-            MailboxPage(item: current, split: split) {
+            MailboxPage(filter: current.filter, split: split) {
                 readerList = $0
                 model.activeList = $0
             }
-                .id(current)
+                .id(current.filter)
                 .transition(.asymmetric(
                     insertion: .move(edge: forward ? .trailing : .leading),
                     removal: .move(edge: forward ? .leading : .trailing)
@@ -188,14 +221,15 @@ struct MailboxPager: View {
     // MARK: - Moving
 
     private func move(by offset: Int) {
-        let target = index + offset
+        // Off the board there's only one way to go: on to its first page.
+        let target = index.map { $0 + offset } ?? (offset > 0 ? 0 : -1)
         guard items.indices.contains(target) else { return }
         move(to: items[target])
     }
 
     private func move(to item: SidebarItem) {
-        guard item != current else { return }
-        forward = (items.firstIndex(of: item) ?? 0) > index
+        guard item.filter != current.filter else { return }
+        forward = (items.firstIndex(of: item) ?? 0) > (index ?? -1)
         withAnimation(.easeInOut(duration: 0.22)) {
             model.mailbox = item.filter
             // The reader walks the list it was opened from; that list is leaving.
@@ -206,7 +240,7 @@ struct MailboxPager: View {
 
 /// One mailbox as a page, with its own live query.
 private struct MailboxPage: View {
-    let item: SidebarItem
+    let filter: MailboxFilter
     let split: Bool
     let onActive: (ThreadListModel) -> Void
     @EnvironmentObject var model: AppModel
@@ -214,7 +248,7 @@ private struct MailboxPage: View {
 
     var body: some View {
         ThreadPageList(list: list, emptyText: "Nothing here", split: split, onActive: onActive)
-            .onAppear { list.observe(db: model.db, filter: item.filter) }
+            .onAppear { list.observe(db: model.db, filter: filter) }
     }
 }
 
