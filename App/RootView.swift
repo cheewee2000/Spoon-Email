@@ -594,7 +594,8 @@ struct RootView: View {
                                 defaultComposeId: model.defaultComposeAccount?.id,
                                 setDefaultCompose: model.setDefaultComposeAccount,
                                 setColor: model.setAccountColor,
-                                reconnect: model.reconnect)
+                                reconnect: model.reconnect,
+                                progress: model.syncProgress)
     }
 
 
@@ -701,6 +702,9 @@ struct AccountsSection: View {
     let setDefaultCompose: (String) -> Void
     let setColor: (Account, String?) -> Void
     let reconnect: (Account) -> Void
+    /// Which accounts are still pulling history — the rail's only durable
+    /// answer to "is this one fully synced yet".
+    @ObservedObject var progress: SyncProgress
     @Environment(\.railExpanded) private var expanded
 
     var body: some View {
@@ -711,14 +715,20 @@ struct AccountsSection: View {
                 // the address gone, color and the filled/hollow ring are what
                 // tell two accounts apart until you hover one.
                 let broken = store.needsReauth.contains(account.id)
+                let syncing = progress.threadsSoFar(account.id)
                 RailIcon(account.email,
                          systemImage: account.includeInUnified ? "person.circle.fill" : "person.circle",
                          tint: accountColor(account.id),
-                         // A dead token outranks the compose pencil: the
-                         // account can't send or sync until it's reconnected.
+                         // A dead token outranks everything: the account
+                         // can't send or sync until it's reconnected. A
+                         // backfill in progress outranks the compose pencil —
+                         // the pencil is cosmetic, and whether this account's
+                         // older mail has landed yet changes what you can
+                         // trust the lists and search to show.
                          trailingSymbol: broken ? "exclamationmark.triangle.fill"
+                                       : syncing != nil ? "clock.arrow.circlepath"
                                        : account.id == defaultComposeId ? "square.and.pencil" : nil,
-                         trailingTint: broken ? .orange : nil)
+                         trailingTint: broken ? .orange : syncing != nil ? CWT.orange : nil)
                 #if os(macOS)
                 .tag(MailboxFilter.account(account.id))
                 #else
@@ -733,6 +743,14 @@ struct AccountsSection: View {
                         }
                         Divider()
                     }
+                    // Not a command — the one place the count behind the
+                    // rail's marker is written out, on both platforms.
+                    if let syncing {
+                        Text("Syncing older mail — \(syncing.formatted()) threads so far")
+                    } else {
+                        Text("Fully synced")
+                    }
+                    Divider()
                     Toggle("Include in Unified Inbox", isOn: Binding(
                         get: { account.includeInUnified },
                         set: { _ in Task { await store.toggleUnified(account) } }

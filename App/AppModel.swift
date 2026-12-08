@@ -52,6 +52,10 @@ final class AppModel: ObservableObject {
     let syncEngine: SyncEngine
     let outbox: OutboxManager
     let notifier = MailNotifier()
+    /// Per-account backfill state for the rail. Its own object for the same
+    /// reason `status` is: it changes once per backfill page, and that must
+    /// not re-evaluate every view that observes AppModel.
+    let syncProgress: SyncProgress
     /// The rail's saved arrangement — which is also the board's column order
     /// and their widths. Owned here so model-level navigation and the canvas
     /// read one source.
@@ -121,6 +125,7 @@ final class AppModel: ObservableObject {
         accountStore = AccountStore(db: db, config: GoogleOAuthConfig(clientIDProvider: { Config.googleClientID }))
         syncEngine = SyncEngine(db: db, tokens: accountStore.tokens)
         outbox = OutboxManager(db: db, tokens: accountStore.tokens)
+        syncProgress = SyncProgress(db: db)
         notifier.start()
         notifier.onOpenThread = { [weak self] accountId, threadId in
             self?.openThread(accountId: accountId, threadId: threadId)

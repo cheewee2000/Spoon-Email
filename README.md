@@ -3,13 +3,15 @@
 A fast, keyboard-first Gmail client for macOS and iOS in the spirit of Superhuman.
 Multiple Gmail accounts, one unified inbox. No calendar, no AI.
 
-**Version 0.61.0**
+**Version 0.67.2**
 
 ## Features
 
 - Multiple Gmail accounts → unified inbox, with a multi-column board view
 - Keyboard-first triage: `j`/`k`, `e` archive, `r` reply, `c` compose, `⌘K` command palette
 - Split inbox tabs (Important / Newsletters / Updates / Other) via Gmail categories
+- An account still pulling its history is marked in the rail; its row's menu says
+  how many threads have landed, or "Fully synced"
 - Starred mailbox: every starred thread across accounts, in the inbox or archived
 - Send later + undo send
 - Instant local full-text search (FTS5) with Gmail server-search fallback
