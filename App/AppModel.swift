@@ -1063,6 +1063,31 @@ final class AppModel: ObservableObject {
         return true
     }
 
+    /// Stops a queued or failed send and keeps the text as a draft. The
+    /// explicit version of tapping the row: cancelling a send should not
+    /// also destroy what you wrote, so nothing is discarded here.
+    func cancelQueuedSend(id: String) {
+        Task {
+            guard let item = await outbox.withdraw(id: id) else {
+                flash("That message has already gone out")
+                outboxSummary = await outbox.summary()
+                return
+            }
+            outboxSummary = await outbox.summary()
+            var d = ComposeDraft(
+                accountId: item.accountId, to: item.toList, cc: item.ccList,
+                bcc: item.bccList, subject: item.subject, body: item.bodyText,
+                bodyHTML: item.bodyHTML, attachments: item.attachments,
+                quotedText: item.quotedText, quotedHTML: item.quotedHTML,
+                threadId: item.threadId, inReplyTo: item.inReplyTo,
+                references: item.references, draftMessageId: item.draftMessageId)
+            if !item.localDraftId.isEmpty { d.localId = item.localDraftId }
+            await persistDraft(d, quiet: true)
+            await refreshDraftCount()
+            flash("Send cancelled \u{2014} it's a draft now, nothing was lost")
+        }
+    }
+
     /// Pulls a queued or failed send back out of the outbox and into the
     /// composer. The message stops being on its way the moment it opens, so
     /// say that plainly — the user asked to look at it, and finding it

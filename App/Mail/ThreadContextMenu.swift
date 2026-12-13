@@ -9,6 +9,18 @@ struct ThreadContextMenu: View {
     @EnvironmentObject private var model: AppModel
 
     var body: some View {
+        // A queued or failed send has no labels or read state to flip; the one
+        // useful thing is stopping it, so that is the whole menu.
+        if thread.pendingKind == .queued || thread.pendingKind == .failed {
+            Button("Cancel send") {
+                if let sourceId = thread.pendingSourceId { model.cancelQueuedSend(id: sourceId) }
+            }
+        } else if thread.pendingKind == nil {
+            threadMenu
+        }
+    }
+
+    @ViewBuilder private var threadMenu: some View {
         // Read once per menu open; the row itself only carries the few
         // denormalized flags.
         let labels = model.labelIds(of: thread)

@@ -390,12 +390,24 @@ private struct ThreadPageList: View {
                 }
                 .buttonStyle(.plain)
                 .listRowSeparatorTint(CWT.hairline)
+                // A queued or failed send is not a thread you can file, so the
+                // commit swipe stops it instead of archiving it.
                 .modifier(SwipeToCommit(
-                    label: model.mailbox == .spam ? "Not Spam" : "Archive",
-                    systemImage: model.mailbox == .spam ? "checkmark.shield" : "archivebox",
+                    label: thread.pendingKind == .queued || thread.pendingKind == .failed
+                        ? "Cancel send"
+                        : (model.mailbox == .spam ? "Not Spam" : "Archive"),
+                    systemImage: thread.pendingKind == .queued || thread.pendingKind == .failed
+                        ? "xmark.circle"
+                        : (model.mailbox == .spam ? "checkmark.shield" : "archivebox"),
                     background: split && model.selectedThread?.key == thread.key ? CWT.selection : nil
                 ) {
-                    if model.mailbox == .spam { model.notSpam(thread) } else { model.archive(thread) }
+                    if thread.pendingKind == .queued || thread.pendingKind == .failed {
+                        if let sourceId = thread.pendingSourceId { model.cancelQueuedSend(id: sourceId) }
+                    } else if model.mailbox == .spam {
+                        model.notSpam(thread)
+                    } else {
+                        model.archive(thread)
+                    }
                 })
                 .swipeActions(edge: .leading) {
                     Button {
