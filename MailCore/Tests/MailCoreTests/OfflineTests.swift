@@ -185,6 +185,130 @@ final class OfflineTests: XCTestCase {
         XCTAssertTrue(back?.isQueued ?? false)
     }
 
+    // MARK: - "Still queued" notification
+
+    /// Collects callbacks from the outbox actor.
+    private final class RetryBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var items: [OutboxRetry] = []
+        func record(_ r: OutboxRetry) { lock.lock(); items.append(r); lock.unlock() }
+        var all: [OutboxRetry] { lock.lock(); defer { lock.unlock() }; return items }
+    }
+
+    /// An outbox over `db` whose network monitor is forced online — the
+    /// weak-link case, where the path is satisfied and Gmail still can't be
+    /// reached. (The monitor is kept alive by the caller's `let`.)
+    private func onlineOutbox(_ db: AppDatabase) -> (OutboxManager, NetworkMonitor) {
+        let net = NetworkMonitor()
+        let outbox = OutboxManager(
+            db: db,
+            tokens: TokenManager(config: GoogleOAuthConfig(clientID: "x.apps.googleusercontent.com")),
+            network: net)
+        return (outbox, net)
+    }
+
+    private func item(_ db: AppDatabase, id: String) async throws -> OutboxItem {
+        try await db.writer.read { db in try OutboxItem.fetchOne(db, key: id) }!
+    }
+
+    func testAFailedAttemptThatRetriesSaysTheMessageIsStillQueued() async throws {
+        let db = try AppDatabase.inMemory()
+        try await queue(db, id: "q1", state: "sending")
+        let (outbox, net) = onlineOutbox(db)
+        XCTAssertTrue(net.isOnline, "this is the satisfied-but-useless link")
+        let box = RetryBox()
+        await outbox.setOnSendRetrying { box.record($0) }
+
+        await outbox.recordFailure(try await item(db, id: "q1"), URLError(.timedOut))
+
+        XCTAssertEqual(box.all.count, 1, "the user has to be told it's still waiting")
+        let retry = box.all[0]
+        XCTAssertEqual(retry.id, "q1")
+        XCTAssertEqual(retry.subject, "s")
+        XCTAssertEqual(retry.attempts, 1)
+        XCTAssertFalse(retry.offline,
+                       "the monitor says online — this is the case send() can't catch")
+        XCTAssertGreaterThan(retry.nextAttemptAt, Date(), "another attempt is coming")
+
+        let back = try await item(db, id: "q1")
+        XCTAssertEqual(back.state, "scheduled", "back in the queue, not failed")
+        XCTAssertTrue(back.isQueued)
+        let summary = try await db.writer.read { db in try OutboxSummary.fetch(db) }
+        XCTAssertEqual(summary.queued, 1)
+        XCTAssertEqual(summary.failed, 0, "nothing for the user to fix")
+    }
+
+    func testARefusalGmailWillRepeatDoesNotSayStillQueued() async throws {
+        let db = try AppDatabase.inMemory()
+        try await queue(db, id: "q1", state: "sending")
+        let (outbox, _) = onlineOutbox(db)
+        let box = RetryBox()
+        await outbox.setOnSendRetrying { box.record($0) }
+
+        await outbox.recordFailure(try await item(db, id: "q1"),
+                                   MailError.http(400, "bad address"))
+
+        XCTAssertTrue(box.all.isEmpty,
+                      "this one needs the user, and the failed count is where that is said")
+        let back = try await item(db, id: "q1")
+        XCTAssertEqual(back.state, "failed")
+    }
+
+    func testTheLastRetryableAttemptGivesUpWithoutPromisingAnother() async throws {
+        let db = try AppDatabase.inMemory()
+        try await queue(db, id: "q1", state: "sending",
+                        attempts: SendFailure.maxAttempts - 1)
+        let (outbox, _) = onlineOutbox(db)
+        let box = RetryBox()
+        await outbox.setOnSendRetrying { box.record($0) }
+
+        await outbox.recordFailure(try await item(db, id: "q1"), URLError(.timedOut))
+
+        XCTAssertTrue(box.all.isEmpty, "there is no next attempt to wait for")
+        let back = try await item(db, id: "q1")
+        XCTAssertEqual(back.state, "failed")
+    }
+
+    // MARK: - Waking a queue the path monitor can't see
+
+    func testProofTheLinkWorksMakesABackingOffSendDueNow() async throws {
+        let db = try AppDatabase.inMemory()
+        // Backing off after three attempts against a weak link: eight minutes
+        // of nothing, on a connection NWPathMonitor never saw drop.
+        try await queue(db, id: "q1", state: "scheduled", attempts: 3,
+                        sendAt: Date().addingTimeInterval(240))
+        let (outbox, _) = onlineOutbox(db)
+
+        let moved = await outbox.rescheduleWaitingSends()
+
+        XCTAssertEqual(moved, 1)
+        let back = try await item(db, id: "q1")
+        XCTAssertEqual(back.attempts, 0, "those attempts measured the link, not the message")
+        XCTAssertLessThanOrEqual(back.sendAt.timeIntervalSinceNow, 1,
+                                 "due now, not in four minutes")
+        XCTAssertEqual(back.state, "scheduled")
+    }
+
+    func testProofTheLinkWorksLeavesGivenUpAndFutureSendsAlone() async throws {
+        let db = try AppDatabase.inMemory()
+        // Gave up on its merits: the user retries this one, not the link.
+        try await queue(db, id: "f1", state: "failed", attempts: 2)
+        // Scheduled by the user for later, never attempted.
+        let later = Date().addingTimeInterval(3600)
+        try await queue(db, id: "s1", state: "scheduled", attempts: 0, sendAt: later)
+        let (outbox, _) = onlineOutbox(db)
+
+        let moved = await outbox.rescheduleWaitingSends()
+
+        XCTAssertEqual(moved, 0, "neither row was waiting on the network")
+        let failed = try await item(db, id: "f1")
+        XCTAssertEqual(failed.state, "failed")
+        let scheduled = try await item(db, id: "s1")
+        XCTAssertEqual(scheduled.sendAt.timeIntervalSince1970,
+                       later.timeIntervalSince1970, accuracy: 0.001,
+                       "send later still means later")
+    }
+
     func testMigrationAddsOfflineColumnsToAnExistingDatabase() throws {
         // v19 rows predate the offline work: the new columns must arrive with
         // defaults rather than needing a wipe.

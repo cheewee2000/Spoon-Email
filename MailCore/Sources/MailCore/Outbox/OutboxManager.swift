@@ -26,6 +26,14 @@ public actor OutboxManager {
     /// sends are waiting and whether any gave up.
     private var onQueueChanged: (@Sendable (OutboxSummary) -> Void)?
 
+    /// Called when an attempt failed and the item went back to waiting, so
+    /// the UI can say the message is still queued rather than leave the user
+    /// with an undo toast that implied it went.
+    ///
+    /// Only the retrying case: a send that gave up for good shows up in the
+    /// summary's `failed` count, which already has somewhere to be said.
+    private var onSendRetrying: (@Sendable (OutboxRetry) -> Void)?
+
     public init(db: AppDatabase, tokens: TokenManager,
                 network: NetworkMonitor = .shared) {
         self.db = db
@@ -39,6 +47,10 @@ public actor OutboxManager {
 
     public func setOnQueueChanged(_ handler: @Sendable @escaping (OutboxSummary) -> Void) {
         onQueueChanged = handler
+    }
+
+    public func setOnSendRetrying(_ handler: @Sendable @escaping (OutboxRetry) -> Void) {
+        onSendRetrying = handler
     }
 
     public func updateAccountEmails(_ emails: [String: String]) {
@@ -93,13 +105,40 @@ public actor OutboxManager {
     /// due now. Attempt counts reset, because those attempts measured the
     /// outage, not the message.
     private func networkReturned() async {
-        _ = try? await db.writer.write { db in
+        await rescheduleWaitingSends()
+        await pump()
+    }
+
+    /// Something else just reached Gmail over this link, so a send backing
+    /// off against it has no reason to sit out the rest of that backoff.
+    ///
+    /// `NWPathMonitor` calls a weak-but-present connection satisfied, so
+    /// weak-to-good is not a transition and `networkReturned` never fires for
+    /// it — the case `SendFailure.backoff` notes and couldn't handle. A
+    /// completed sync is the proof the monitor can't give: the poll runs
+    /// every twenty seconds, so this turns a ten-minute cap into a
+    /// twenty-second wait without softening the backoff for a send that is
+    /// genuinely broken (a refusal is `failed`, which this leaves alone).
+    public func linkProvenWorking() async {
+        await rescheduleWaitingSends()
+        await pump()
+    }
+
+    /// Makes every send that is only waiting on the network due now, and
+    /// forgets the attempts it spent waiting. Rows that gave up (`failed`)
+    /// are the user's to retry and are untouched.
+    ///
+    /// Returns how many rows moved, which is also how a test sees this
+    /// without a Gmail round trip.
+    @discardableResult
+    func rescheduleWaitingSends() async -> Int {
+        (try? await db.writer.write { db in
             try db.execute(sql: """
                 UPDATE outbox SET sendAt = ?, attempts = 0
                 WHERE state = 'scheduled' AND attempts > 0
                 """, arguments: [Date()])
-        }
-        await pump()
+            return db.changesCount
+        }) ?? 0
     }
 
     /// Puts a given-up send back in the queue — the user asking again, or the
@@ -194,7 +233,10 @@ public actor OutboxManager {
     }
 
     /// Decides what a failed send does next, and writes it down.
-    private func recordFailure(_ item: OutboxItem, _ error: Error) async {
+    ///
+    /// Internal rather than private so a test can drive the one branch that
+    /// matters here without a Gmail round trip.
+    func recordFailure(_ item: OutboxItem, _ error: Error) async {
         let attempts = item.attempts + 1
         let offline = !network.isOnline
         let disposition = SendFailure.disposition(for: error)
@@ -219,6 +261,40 @@ public actor OutboxManager {
                 arguments: [nextState, error.localizedDescription, storedAttempts,
                             nextAt, item.id])
         }
+        // The message is still in the queue and still going out. The user
+        // was last told "Sending in 5s", so silence here reads as sent and
+        // the next thing they see is an error — tell them it's waiting.
+        if retrying {
+            onSendRetrying?(OutboxRetry(id: item.id, subject: item.subject,
+                                        attempts: storedAttempts,
+                                        nextAttemptAt: nextAt, offline: offline))
+        }
+    }
+}
+
+/// A send whose attempt failed and that is going back to waiting.
+///
+/// Deliberately not an error: nothing is lost, nothing is owed to the user,
+/// and the only thing they need is to know the message is still queued.
+public struct OutboxRetry: Equatable, Sendable {
+    public let id: String
+    public let subject: String
+    /// Attempts counted against the message so far — an outage doesn't
+    /// advance this, so it stays a measure of the message's own trouble.
+    public let attempts: Int
+    /// When the next attempt is due.
+    public let nextAttemptAt: Date
+    /// The monitor saw the path drop, as against a link that claims to be
+    /// there and still can't reach Gmail — the train-window case.
+    public let offline: Bool
+
+    public init(id: String, subject: String, attempts: Int,
+                nextAttemptAt: Date, offline: Bool) {
+        self.id = id
+        self.subject = subject
+        self.attempts = attempts
+        self.nextAttemptAt = nextAttemptAt
+        self.offline = offline
     }
 }
 

@@ -161,7 +161,7 @@ struct RootView: View {
         }
         .overlay(alignment: .bottom) {
             if let toast = model.undoToast {
-                UndoToast(until: toast.until) {
+                UndoToast(until: toast.until, queued: !model.isOnline) {
                     model.undoSend()
                 } expired: {
                     model.undoToast = nil
@@ -188,6 +188,9 @@ struct RootView: View {
             if scenePhase == .active {
                 model.syncNow()
                 model.startBackfillIfNeeded()
+                // Coming back to the app is the other moment a queued send is
+                // expected to move, backoff or no backoff.
+                model.wakeOutbox()
             }
             #if os(iOS)
             // Arm the next wake-up on the way out; iOS only honours a request
@@ -703,6 +706,10 @@ private struct StatusLine<Content: View>: View {
 
 struct UndoToast: View {
     let until: Date
+    /// There's no link to send over, so the countdown is counting down to
+    /// joining a queue, not to delivery. Saying "Sending in 5s" there is the
+    /// line that made a queued message look like a lost one.
+    let queued: Bool
     let undo: () -> Void
     let expired: () -> Void
 
@@ -710,7 +717,8 @@ struct UndoToast: View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
             let remaining = max(0, Int(until.timeIntervalSince(context.date).rounded(.up)))
             HStack(spacing: 16) {
-                Text("Sending in \(remaining)s")
+                Text(queued ? "Queued — it'll send when you're back online"
+                            : "Sending in \(remaining)s")
                     .font(CWT.font(12))
                     .monospacedDigit()
                 // ⌘Z lives on the Edit ▸ Undo menu item now, which routes to

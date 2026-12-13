@@ -41,6 +41,12 @@ public actor SyncEngine {
     public var statusHandler: (@Sendable (String?) -> Void)?
     public func setStatusHandler(_ h: @Sendable @escaping (String?) -> Void) { statusHandler = h }
 
+    /// Called with an account id each time a pass over it finishes without
+    /// error — proof that this link reaches Gmail right now, which is more
+    /// than `NWPathMonitor` can say about a weak one.
+    public var syncSuccessHandler: (@Sendable (String) -> Void)?
+    public func setSyncSuccessHandler(_ h: @Sendable @escaping (String) -> Void) { syncSuccessHandler = h }
+
     /// Fires once per incremental pass with everything that arrived in it.
     /// Batched rather than per-message so a long offline gap raises one
     /// summary instead of fifty banners.
@@ -90,6 +96,7 @@ public actor SyncEngine {
                     try await incrementalSync(account: acct)
                 }
                 await refreshDraftThreadsOnce(accountId: acct.id)
+                syncSuccessHandler?(acct.id)
             } catch {
                 if let e = error as? MailError, e.isAuthFailure {
                     authFailureHandler?(account.id)

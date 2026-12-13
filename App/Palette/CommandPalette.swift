@@ -88,7 +88,13 @@ struct CommandPalette: View {
                 }
             }
         }
+        #if os(macOS)
         .frame(width: 480)
+        #else
+        // A phone is narrower than the Mac's fixed card: take the width
+        // that's there rather than overflowing it.
+        .frame(maxWidth: 480)
+        #endif
         .background(CWT.paper)
         .overlay(Rectangle().strokeBorder(CWT.hairline, lineWidth: 1))
         .onAppear {
@@ -98,6 +104,7 @@ struct CommandPalette: View {
         #if os(macOS)
         .onExitCommand { isPresented = false }
         #else
+        .padding(.horizontal, 12)
         .onKeyPress(.escape) {
             isPresented = false
             return .handled

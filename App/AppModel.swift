@@ -81,7 +81,10 @@ final class AppModel: ObservableObject {
     var offlineStatus: String? {
         var waiting: [String] = []
         if outboxSummary.queued > 0 {
-            waiting.append("\(outboxSummary.queued) to send")
+            // "1 to send" was read as "one being sent". The queue is the
+            // only place a message can be that is neither Sent nor Drafts,
+            // so the line has to say waiting, not send.
+            waiting.append("\(outboxSummary.queued) message\(outboxSummary.queued == 1 ? "" : "s") waiting to send")
         }
         if unsyncedDraftCount > 0 {
             waiting.append("\(unsyncedDraftCount) draft\(unsyncedDraftCount == 1 ? "" : "s") unsaved to Gmail")
@@ -175,6 +178,11 @@ final class AppModel: ObservableObject {
             await syncEngine.setAuthFailureHandler { [weak self] accountId in
                 Task { @MainActor in self?.accountStore.markNeedsReauth(accountId) }
             }
+            // A sync that landed is the only honest signal that a weak link
+            // has turned usable — see OutboxManager.linkProvenWorking().
+            await syncEngine.setSyncSuccessHandler { [weak self] _ in
+                Task { @MainActor in self?.wakeOutbox() }
+            }
             await syncEngine.setNewMailHandler { [weak self] items in
                 Task { @MainActor in self?.notifier.post(items) }
             }
@@ -183,6 +191,9 @@ final class AppModel: ObservableObject {
             }
             await outbox.setOnQueueChanged { [weak self] summary in
                 Task { @MainActor in self?.outboxSummary = summary }
+            }
+            await outbox.setOnSendRetrying { [weak self] retry in
+                Task { @MainActor in self?.sendIsStillQueued(retry) }
             }
             await pushAccountEmails()
             await outbox.start()
@@ -932,9 +943,10 @@ final class AppModel: ObservableObject {
                 if online {
                     self.flushLocalDrafts()
                 } else {
-                    // Clear a stale "Save draft failed" from before the drop:
-                    // the footer now says Offline, which is the true story.
-                    if self.lastError?.hasPrefix("Save draft failed") == true {
+                    // Clear a stale draft-push complaint from before the
+                    // drop: the footer now says Offline, which is the true
+                    // story.
+                    if self.lastError?.hasPrefix("Draft saved on this device") == true {
                         self.lastError = nil
                     }
                 }
@@ -1105,8 +1117,23 @@ final class AppModel: ObservableObject {
                 id: d.localId, error: error.localizedDescription)
             // Offline is not an error the user needs told about — the footer
             // already says so, and the draft is safe locally.
+            //
+            // Nor is a permanent one a loss: the local write above already
+            // happened and the row still needs pushing, so it goes to Gmail
+            // on the next flush. "Save draft failed" read as the text being
+            // gone — which is exactly what a captive portal's 404, or any
+            // 4xx from something that isn't Gmail, used to announce. Lead
+            // with the copy that is safe, and keep the two cases that the
+            // user can actually act on named.
             if SendFailure.disposition(for: error) == .permanent {
-                lastError = "Save draft failed: \(error.localizedDescription)"
+                let mail = error as? MailError
+                if mail?.isAuthFailure == true {
+                    lastError = "Draft saved on this device — \(accountEmail(d.accountId)) needs signing in again before it reaches Gmail"
+                } else if case .notConfigured? = mail {
+                    lastError = "Draft saved on this device — \(error.localizedDescription)"
+                } else {
+                    lastError = "Draft saved on this device — Gmail wouldn't take a copy: \(error.localizedDescription)"
+                }
             }
             return nil
         }
@@ -1228,7 +1255,10 @@ final class AppModel: ObservableObject {
                 if date == nil {
                     undoToast = (item.id, sendAt, draft)
                     // Offline the message is in the queue, not on its way —
-                    // say so, or the undo toast reads as "sent".
+                    // say so, or the undo toast reads as "sent". (A link the
+                    // monitor calls up but that can't reach Gmail looks like
+                    // a normal send from here; the first failed attempt is
+                    // what corrects it — see sendIsStillQueued.)
                     if !NetworkMonitor.shared.isOnline {
                         flash("Queued — it'll send when you're back online")
                     }
@@ -1243,6 +1273,30 @@ final class AppModel: ObservableObject {
                 lastError = error.localizedDescription
             }
         }
+    }
+
+    /// Nudges the outbox: anything waiting on the network is due now.
+    ///
+    /// Called when a sync proves the link works and when the app comes back
+    /// to the foreground — the two moments a user expects the queue to move
+    /// and the path monitor has nothing to say.
+    func wakeOutbox() {
+        Task { await outbox.linkProvenWorking() }
+    }
+
+    /// An attempt on a queued send failed and the message went back to
+    /// waiting.
+    ///
+    /// This is the weak-link case the offline check in `send` can't catch: on
+    /// a train with a satisfied path and no usable one, the user got the
+    /// ordinary undo toast, which reads as sent, and then nothing — the
+    /// message was in the outbox, which is neither Sent nor Drafts. So say
+    /// where it is. It is not an error (`lastError` would be wrong: nothing
+    /// is lost and there is nothing to do), and the footer's count carries it
+    /// once this line fades.
+    private func sendIsStillQueued(_ retry: OutboxRetry) {
+        guard !retry.offline else { return }   // the footer already says Offline
+        flash("Still queued — waiting for a better connection")
     }
 
     // MARK: - Unsubscribe / block / attachments

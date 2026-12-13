@@ -97,12 +97,26 @@ struct MailboxPager: View {
             searchList.observeSearch(db: model.db, query: searchText)
         }
         .toolbar {
+            // Cmd-K is the Mac's way in and was the only way in — on a phone
+            // with no hardware keyboard there was none at all, which left the
+            // palette's recovery actions (reopening a draft saved on this
+            // device, retrying a failed send) unreachable exactly when they
+            // are what's needed.
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    model.showPalette = true
+                } label: {
+                    Image(systemName: "command")
+                }
+                .accessibilityLabel("Commands")
+            }
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
                     model.compose()
                 } label: {
                     Image(systemName: "square.and.pencil")
                 }
+                .accessibilityLabel("Compose")
             }
         }
         // One selection drives both layouts, so the open email survives the
