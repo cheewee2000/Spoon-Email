@@ -15,7 +15,12 @@
 	     The mailto: handling it switches on is in place either way, so a
 	     build without the grant behaves exactly as it did — it just can't be
 	     picked as the default. -->
+	<!-- TEMPORARILY DISABLED for the OTA build of 2026-12-13: the App ID does
+	     not carry this entitlement yet, so signing fails with it present.
+	     Re-enable once the Default Email Handler request is granted. -->
+	<!--
 	<key>com.apple.developer.mail-app</key>
 	<true/>
+	-->
 </dict>
 </plist>
