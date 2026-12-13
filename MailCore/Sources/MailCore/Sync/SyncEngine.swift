@@ -69,64 +69,84 @@ public actor SyncEngine {
     /// Deliberately does NOT touch the backfill — a backfill chunk takes
     /// minutes, and letting it share this pass meant new mail waited behind
     /// years of old mail (and a manual refresh mid-chunk did nothing at all).
+    ///
+    /// Accounts run side by side. One after another, an account with a long
+    /// catch-up held up every account behind it — on the phone, which wakes
+    /// to hours of changes, the last ones could wait minutes for a turn.
     public func syncAll(accounts: [Account]) async {
-        for account in accounts where !syncingAccounts.contains(account.id) {
-            syncingAccounts.insert(account.id)
-            defer { syncingAccounts.remove(account.id) }
-            do {
-                statusHandler?("Syncing \(account.email)…")
-                try await replayPendingOps(accountId: account.id)
-                // The caller's Account may be a stale in-memory copy; sync
-                // state (historyId, backfill progress) lives in the DB row.
-                var acct = (try await db.writer.read { [id = account.id] db in
-                    try Account.fetchOne(db, key: id)
-                }) ?? account
-                try await ensureOpenLabel(account: &acct)
-                if acct.historyId == nil {
-                    // First contact: pin the history baseline before backfill
-                    // starts so nothing arriving during it is missed.
-                    let client = GmailClient(accountId: acct.id, tokens: tokens, background: true)
-                    let baseline = try await client.profile().historyId
-                    try await db.writer.write { [id = acct.id] db in
-                        try db.execute(sql: "UPDATE account SET historyId = ? WHERE id = ?",
-                                       arguments: [baseline, id])
-                    }
-                    acct.historyId = baseline
-                } else {
-                    try await incrementalSync(account: acct)
-                }
-                await refreshDraftThreadsOnce(accountId: acct.id)
-                syncSuccessHandler?(acct.id)
-            } catch {
-                if let e = error as? MailError, e.isAuthFailure {
-                    authFailureHandler?(account.id)
-                    statusHandler?("Reconnect \(account.email) — Google signed it out")
-                } else {
-                    statusHandler?("Sync failed: \(account.email)")
-                }
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
+        await withTaskGroup(of: Void.self) { group in
+            for account in accounts where !syncingAccounts.contains(account.id) {
+                syncingAccounts.insert(account.id)
+                group.addTask { await self.sync(account) }
             }
         }
         statusHandler?(nil)
     }
 
+    private func sync(_ account: Account) async {
+        defer { syncingAccounts.remove(account.id) }
+        do {
+            statusHandler?("Syncing \(account.email)…")
+            try await replayPendingOps(accountId: account.id)
+            // The caller's Account may be a stale in-memory copy; sync
+            // state (historyId, backfill progress) lives in the DB row.
+            var acct = (try await db.writer.read { [id = account.id] db in
+                try Account.fetchOne(db, key: id)
+            }) ?? account
+            try await ensureOpenLabel(account: &acct)
+            if acct.historyId == nil {
+                // First contact: pin the history baseline before backfill
+                // starts so nothing arriving during it is missed.
+                let client = GmailClient(accountId: acct.id, tokens: tokens, background: true)
+                let baseline = try await client.profile().historyId
+                try await db.writer.write { [id = acct.id] db in
+                    try db.execute(sql: "UPDATE account SET historyId = ? WHERE id = ?",
+                                   arguments: [baseline, id])
+                }
+                acct.historyId = baseline
+            } else {
+                try await incrementalSync(account: acct)
+            }
+            await refreshDraftThreadsOnce(accountId: acct.id)
+            syncSuccessHandler?(acct.id)
+        } catch {
+            if let e = error as? MailError, e.isAuthFailure {
+                authFailureHandler?(account.id)
+                statusHandler?("Reconnect \(account.email) — Google signed it out")
+            } else {
+                statusHandler?("Sync failed: \(account.email)")
+            }
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+        }
+    }
+
     /// One chunk of old mail per account, run on its own slow schedule. The
     /// actor is reentrant across awaits, so `syncAll` keeps interleaving with
     /// this and new mail lands while the archive is still filling in.
+    ///
+    /// Accounts run side by side here too, and mail comes before spam. A
+    /// fresh sign-in used to pull the first account's whole spam folder —
+    /// hundreds of threads, one at a time — before any account's first real
+    /// message, so the lists sat empty for minutes with nothing to show why.
     public func backfillPass(accounts: [Account]) async {
-        for account in accounts where !backfillingAccounts.contains(account.id) {
-            let acct = ((try? await db.writer.read { [id = account.id] db in
-                try Account.fetchOne(db, key: id)
-            }) ?? nil) ?? account
-            guard !acct.backfillDone || !acct.spamSynced else { continue }
-            backfillingAccounts.insert(acct.id)
-            defer { backfillingAccounts.remove(acct.id) }
-            if !acct.spamSynced {
-                try? await catchUpSpam(account: acct)
+        await withTaskGroup(of: Void.self) { group in
+            for account in accounts where !backfillingAccounts.contains(account.id) {
+                backfillingAccounts.insert(account.id)
+                group.addTask { await self.backfill(account) }
             }
-            if !acct.backfillDone {
-                try? await continueBackfill(account: acct)
-            }
+        }
+    }
+
+    private func backfill(_ account: Account) async {
+        defer { backfillingAccounts.remove(account.id) }
+        let acct = ((try? await db.writer.read { [id = account.id] db in
+            try Account.fetchOne(db, key: id)
+        }) ?? nil) ?? account
+        if !acct.backfillDone {
+            try? await continueBackfill(account: acct)
+        }
+        if !acct.spamSynced {
+            try? await catchUpSpam(account: acct)
         }
     }
 
@@ -135,6 +155,7 @@ public actor SyncEngine {
     /// after 30 days, so this is a page or two, not a second backfill.
     private func catchUpSpam(account: Account) async throws {
         let client = GmailClient(accountId: account.id, tokens: tokens, background: true)
+        statusHandler?("Syncing spam (\(account.email))…")
         var pageToken: String? = nil
         repeat {
             let page = try await client.listThreads(labelIds: [GmailLabels.spam],
@@ -378,7 +399,7 @@ public actor SyncEngine {
         guard let startId = account.historyId else { return }  // baseline set by syncAll
         let client = GmailClient(accountId: account.id, tokens: tokens, background: true)
 
-        var threadIds = Set<String>()
+        var changed: [String] = []  // history order: oldest change first
         var newHistoryId: String?
         var pageToken: String?
         do {
@@ -386,10 +407,10 @@ public actor SyncEngine {
                 let page = try await client.listHistory(startHistoryId: startId, pageToken: pageToken)
                 newHistoryId = page.historyId ?? newHistoryId
                 for h in page.history ?? [] {
-                    (h.messagesAdded ?? []).forEach { threadIds.insert($0.message.threadId) }
-                    (h.messagesDeleted ?? []).forEach { threadIds.insert($0.message.threadId) }
-                    (h.labelsAdded ?? []).forEach { threadIds.insert($0.message.threadId) }
-                    (h.labelsRemoved ?? []).forEach { threadIds.insert($0.message.threadId) }
+                    (h.messagesAdded ?? []).forEach { changed.append($0.message.threadId) }
+                    (h.messagesDeleted ?? []).forEach { changed.append($0.message.threadId) }
+                    (h.labelsAdded ?? []).forEach { changed.append($0.message.threadId) }
+                    (h.labelsRemoved ?? []).forEach { changed.append($0.message.threadId) }
                 }
                 pageToken = page.nextPageToken
             } while pageToken != nil
@@ -405,13 +426,31 @@ public actor SyncEngine {
             return
         }
 
+        // Latest change first, so mail that just arrived shows before the
+        // backlog of threads another device archived or read.
+        var seen = Set<String>()
+        let threadIds = changed.reversed().filter { seen.insert($0).inserted }
+
+        // Six at a time, as the backfill does: one by one, a few hundred
+        // changed threads took minutes. nil = gone from Gmail.
         var arrived: [NewMail] = []
-        for threadId in threadIds {
-            do {
-                let gThread = try await client.getThread(threadId)
-                arrived += try await store(gThread: gThread, accountId: account.id, detectNewMail: true)
-            } catch MailError.http(404, _) {
-                try await deleteLocalThread(accountId: account.id, threadId: threadId)
+        try await withThrowingTaskGroup(of: (String, GThread?).self) { group in
+            var iterator = threadIds.makeIterator()
+            func addNext(_ group: inout ThrowingTaskGroup<(String, GThread?), Error>) {
+                guard let id = iterator.next() else { return }
+                group.addTask {
+                    do { return (id, try await client.getThread(id)) }
+                    catch MailError.http(404, _) { return (id, nil) }
+                }
+            }
+            for _ in 0..<6 { addNext(&group) }
+            while let (id, gThread) = try await group.next() {
+                if let gThread {
+                    arrived += try await store(gThread: gThread, accountId: account.id, detectNewMail: true)
+                } else {
+                    try await deleteLocalThread(accountId: account.id, threadId: id)
+                }
+                addNext(&group)
             }
         }
         if !arrived.isEmpty { newMailHandler?(arrived) }
