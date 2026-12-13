@@ -347,6 +347,31 @@ public final class AppDatabase: Sendable {
             // The Starred mailbox: a handful of threads out of all of them.
             try db.execute(sql: "CREATE INDEX index_thread_starred_date ON thread(lastDate) WHERE isStarred = 1")
         }
+        m.registerMigration("v20") { db in
+            // Offline mode. Drafts get a local home — they used to live only
+            // on Gmail, so autosave with no network saved nothing and closing
+            // the composer lost the text.
+            try db.create(table: "local_draft") { t in
+                t.primaryKey("id", .text)
+                t.column("accountId", .text).notNull()
+                t.column("payload", .text).notNull()
+                t.column("gmailDraftId", .text).notNull().defaults(to: "")
+                t.column("draftMessageId", .text).notNull().defaults(to: "")
+                t.column("updatedAt", .datetime).notNull()
+                t.column("syncedAt", .datetime)
+                t.column("lastError", .text)
+            }
+            // The push queue reads only the rows Gmail is behind on.
+            try db.execute(sql: """
+                CREATE INDEX index_local_draft_unsynced ON local_draft(updatedAt)
+                WHERE syncedAt IS NULL
+                """)
+            // The outbox retried on a flat 60 s heartbeat and never counted
+            // attempts, so a send Gmail will always refuse retried forever.
+            try db.execute(sql: "ALTER TABLE outbox ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+            // Ties a queued send back to the local draft it came from.
+            try db.execute(sql: "ALTER TABLE outbox ADD COLUMN localDraftId TEXT NOT NULL DEFAULT ''")
+        }
         return m
     }
 }

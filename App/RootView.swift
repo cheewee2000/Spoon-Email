@@ -445,6 +445,23 @@ struct RootView: View {
         actions.append(PaletteAction("Sync Now", systemImage: "arrow.clockwise", shortcut: "⌘R") {
             model.syncNow()
         })
+        // Offline, a draft Gmail hasn't got yet is in no mailbox — the Drafts
+        // list is Gmail's DRAFT label. This is the way back into it.
+        if model.unsyncedDraftCount > 0 {
+            actions.append(PaletteAction(
+                model.unsyncedDraftCount == 1
+                    ? "Reopen Draft Saved on This Device"
+                    : "Reopen Drafts Saved on This Device (\(model.unsyncedDraftCount))",
+                systemImage: "externaldrive.badge.exclamationmark") {
+                model.resumeNewestLocalDraft()
+            })
+        }
+        if model.outboxSummary.failed > 0 {
+            actions.append(PaletteAction("Retry Failed Sends (\(model.outboxSummary.failed))",
+                                         systemImage: "paperplane.circle") {
+                model.retryFailedSends()
+            })
+        }
         if let t = model.selectedThread {
             actions.append(PaletteAction("Unsubscribe", systemImage: "envelope.arrow.triangle.branch") {
                 model.beginUnsubscribe(t)
@@ -606,12 +623,25 @@ struct RootView: View {
         if sidebarExpanded {
             HStack(spacing: 8) {
                 logo
-                StatusLine(status: model.status) { line in
-                    Text(line)
+                if let offline = model.offlineStatus {
+                    // Outranks the sync status: the user needs to know their
+                    // mail isn't moving, and why, before anything else.
+                    Text(offline)
                         .font(CWT.caption)
-                        .foregroundStyle(CWT.ink3)
+                        .foregroundStyle(model.isOnline ? CWT.ink2 : CWT.ink3)
                         .lineLimit(1)
                         .truncationMode(.tail)
+                        .help(model.isOnline
+                              ? "Waiting on Gmail — queued mail goes out by itself"
+                              : "No connection — drafts are saved on this device and queued mail sends when you're back")
+                } else {
+                    StatusLine(status: model.status) { line in
+                        Text(line)
+                            .font(CWT.caption)
+                            .foregroundStyle(CWT.ink3)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
                 }
                 Spacer(minLength: 4)
                 expandToggle
@@ -621,7 +651,9 @@ struct RootView: View {
         } else {
             VStack(spacing: 8) {
                 expandToggle
-                StatusLine(status: model.status) { line in logo.railTitle(line) }
+                StatusLine(status: model.status) { line in
+                    logo.railTitle(model.offlineStatus ?? line)
+                }
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 8)

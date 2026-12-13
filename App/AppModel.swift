@@ -71,6 +71,29 @@ final class AppModel: ObservableObject {
         get { status.text }
         set { if status.text != newValue { status.text = newValue } }
     }
+
+    /// What the footer says about connectivity and the queue, or nil when
+    /// there's nothing to report (online, nothing waiting) and the sync
+    /// status or version number should have the line instead.
+    ///
+    /// Offline outranks the queue: knowing why nothing is moving matters
+    /// more than the count, and the count is in the same breath anyway.
+    var offlineStatus: String? {
+        var waiting: [String] = []
+        if outboxSummary.queued > 0 {
+            waiting.append("\(outboxSummary.queued) to send")
+        }
+        if unsyncedDraftCount > 0 {
+            waiting.append("\(unsyncedDraftCount) draft\(unsyncedDraftCount == 1 ? "" : "s") unsaved to Gmail")
+        }
+        if !isOnline {
+            return waiting.isEmpty ? "Offline" : "Offline — " + waiting.joined(separator: ", ")
+        }
+        if outboxSummary.failed > 0 {
+            return "\(outboxSummary.failed) send\(outboxSummary.failed == 1 ? "" : "s") failed"
+        }
+        return waiting.isEmpty ? nil : waiting.joined(separator: ", ")
+    }
     /// Attachment shown in Quick Look; RootView binds it to .quickLookPreview.
     @Published var previewURL: URL?
     @Published var draft: ComposeDraft?
@@ -109,9 +132,24 @@ final class AppModel: ObservableObject {
     @Published var showClientSetup = false
     @Published var openUnreadCount = 0
     @Published var unsubscribe: UnsubscribeSession?
+    /// False while the machine has no route out. Drives the footer's
+    /// "Offline" line and decides whether a draft save even tries Gmail.
+    @Published var isOnline = NetworkMonitor.shared.isOnline
+    /// Sends waiting to go out, and sends that gave up.
+    @Published var outboxSummary = OutboxSummary()
+    /// Drafts whose text is on this machine but not yet on Gmail.
+    @Published var unsyncedDraftCount = 0
 
     private var openUnreadCancellable: AnyDatabaseCancellable?
     private var backfillTask: Task<Void, Never>?
+    private var networkObserver: UUID?
+    /// The push of local drafts to Gmail, serialised so a reconnect and the
+    /// periodic flush can't both create a draft from the same row.
+    private var draftFlush: Task<Void, Never>?
+    /// `local_draft.id`s with a composer currently open on them. The flush
+    /// leaves these to the composer's own save chain, which holds the Gmail
+    /// ids it needs to update in place rather than duplicate.
+    private var openComposeDraftIds: Set<String> = []
 
     static let undoWindow: TimeInterval = 10
     private static let defaultComposeKey = "defaultComposeAccountId"
@@ -143,14 +181,22 @@ final class AppModel: ObservableObject {
             await outbox.setOnSent { [weak self] accountId, threadId in
                 Task { @MainActor in self?.didSend(accountId: accountId, threadId: threadId) }
             }
+            await outbox.setOnQueueChanged { [weak self] summary in
+                Task { @MainActor in self?.outboxSummary = summary }
+            }
             await pushAccountEmails()
             await outbox.start()
+            self.outboxSummary = await outbox.summary()
+            // Anything the last run couldn't hand to Gmail — drafts typed
+            // offline, then the app quit — goes now.
+            self.flushLocalDrafts()
             syncNow()
             loadLabels()
             // Backfill deliberately does NOT start here — see
             // startBackfillIfNeeded().
         }
         startPolling()
+        startNetworkWatch()
         // Sidebar badge: unread threads waiting in Open.
         openUnreadCancellable = ValueObservation
             .tracking { db in
@@ -293,6 +339,9 @@ final class AppModel: ObservableObject {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 20_000_000_000)
                 self?.syncNow()
+                // Catches a draft whose push failed while online — a reconnect
+                // isn't coming to trigger the flush in that case.
+                self?.flushLocalDrafts()
             }
         }
     }
@@ -849,7 +898,8 @@ final class AppModel: ObservableObject {
             threadId: isReply ? m.threadId : nil,
             inReplyTo: isReply ? inReplyTo : "",
             references: isReply ? m.referencesHeader : "",
-            draftMessageId: m.id)
+            draftMessageId: m.id,
+            localId: LocalDraft.id(forGmailMessage: m.id))
         // Every part comes along — inline images and attached files. Re-saving
         // replaces the Gmail draft with what the composer holds, so a part
         // left behind here is a part deleted on the next autosave or send.
@@ -869,12 +919,166 @@ final class AppModel: ObservableObject {
         Task { await persistDraft(d) }
     }
 
-    /// Writes the draft to Gmail and returns the ids it lives under now —
-    /// the message id changes on every update, so autosave feeds the result
-    /// back into the open composer. nil when the save failed. `quiet` skips
-    /// the toast and the immediate re-sync (autosave ticks).
+    // MARK: - Offline
+
+    /// Watches the link and acts on it coming back: queued sends go out (the
+    /// outbox has its own observer for that) and drafts typed offline are
+    /// pushed to Gmail.
+    private func startNetworkWatch() {
+        isOnline = NetworkMonitor.shared.isOnline
+        networkObserver = NetworkMonitor.shared.observe { [weak self] online in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isOnline = online
+                if online {
+                    self.flushLocalDrafts()
+                } else {
+                    // Clear a stale "Save draft failed" from before the drop:
+                    // the footer now says Offline, which is the true story.
+                    if self.lastError?.hasPrefix("Save draft failed") == true {
+                        self.lastError = nil
+                    }
+                }
+            }
+        }
+    }
+
+    /// Pushes every draft Gmail is behind on, oldest first.
+    ///
+    /// Runs on launch, on the link returning, and after a save that couldn't
+    /// reach Gmail. Serialised: two pushes of one row would create two Gmail
+    /// drafts, since the first hasn't reported its id when the second starts.
+    func flushLocalDrafts() {
+        guard draftFlush == nil else { return }
+        draftFlush = Task { @MainActor in
+            defer { draftFlush = nil }
+            guard NetworkMonitor.shared.isOnline else { return }
+            let pending = (try? await db.localDraftsNeedingPush()) ?? []
+            var pushedAny = false
+            for row in pending {
+                // A composer open on this draft pushes its own saves.
+                guard !openComposeDraftIds.contains(row.id) else { continue }
+                guard let payload = row.decodedPayload else {
+                    // Undecodable — a payload from a future schema, or a
+                    // corrupt row. Leave it on disk rather than lose text,
+                    // but stop retrying it every flush.
+                    try? await db.recordLocalDraftPushFailure(
+                        id: row.id, error: "Draft could not be read")
+                    continue
+                }
+                guard accountStore.accounts.contains(where: { $0.id == payload.accountId }) else {
+                    continue  // account signed out since; its draft waits
+                }
+                let builtFrom = row.updatedAt
+                var d = ComposeDraft(payload: payload, localId: row.id)
+                d.gmailDraftId = row.gmailDraftId
+                d.draftMessageId = row.draftMessageId
+                guard let ids = await pushDraftToGmail(d) else {
+                    // Still no good — the next flush (or reconnect) retries.
+                    break
+                }
+                try? await db.markLocalDraftPushed(
+                    id: row.id, gmailDraftId: ids.draftId, draftMessageId: ids.messageId,
+                    contentUpdatedAt: builtFrom)
+                pushedAny = true
+            }
+            await refreshDraftCount()
+            if pushedAny { syncNow() }
+        }
+    }
+
+    /// Opens the most recently touched draft Gmail hasn't got, so a draft
+    /// typed offline can be picked back up — including after a relaunch,
+    /// where it exists in no mailbox until the push lands.
+    func resumeNewestLocalDraft() {
+        Task {
+            let rows = (try? await db.allLocalDrafts()) ?? []
+            guard let row = rows.first(where: { $0.needsPush }),
+                  let payload = row.decodedPayload else {
+                flash("No drafts waiting on this device")
+                await refreshDraftCount()
+                return
+            }
+            var d = ComposeDraft(payload: payload, localId: row.id)
+            d.gmailDraftId = row.gmailDraftId
+            d.draftMessageId = row.draftMessageId
+            draft = d
+        }
+    }
+
+    /// Puts every given-up send back in the queue.
+    func retryFailedSends() {
+        Task {
+            await outbox.retryAllFailed()
+            outboxSummary = await outbox.summary()
+        }
+    }
+
+    func refreshDraftCount() async {
+        unsyncedDraftCount = (try? await db.unsyncedLocalDraftCount()) ?? 0
+    }
+
+    /// Marks a draft as having a composer open on it, so the background flush
+    /// keeps its hands off.
+    func beginEditing(localDraftId: String) { openComposeDraftIds.insert(localDraftId) }
+
+    func endEditing(localDraftId: String) {
+        openComposeDraftIds.remove(localDraftId)
+        // Whatever the composer couldn't get to Gmail is the flush's now.
+        flushLocalDrafts()
+    }
+
+    // MARK: - Drafts
+
+    /// Saves the composer's content locally, then pushes it to Gmail.
+    ///
+    /// Local first, always: a write to SQLite can't fail for want of a
+    /// network, so the text is safe before anything is attempted over the
+    /// wire. Drafts used to go straight to Gmail and nowhere else, which is
+    /// why a draft typed offline vanished when the composer closed.
+    ///
+    /// Returns the Gmail ids once the server has them — the message id
+    /// changes on every update, so autosave feeds the result back into the
+    /// open composer. nil when the push hasn't happened (offline, or it
+    /// failed); the local copy is saved either way. `quiet` skips the toast
+    /// and the immediate re-sync (autosave ticks).
     @discardableResult
     func persistDraft(_ d: ComposeDraft, quiet: Bool = false) async -> (draftId: String, messageId: String)? {
+        let payload = d.payload
+        let savedAt = Date()
+        do {
+            try await db.saveLocalDraft(id: d.localId, accountId: d.accountId, payload: payload,
+                                        gmailDraftId: d.gmailDraftId,
+                                        draftMessageId: d.draftMessageId, at: savedAt)
+        } catch {
+            // The local write is the one that must not fail. If it does, say
+            // so loudly — there is no other copy.
+            lastError = "Could not save draft locally: \(error.localizedDescription)"
+        }
+        await refreshDraftCount()
+
+        guard NetworkMonitor.shared.isOnline else {
+            if !quiet { flash("Draft saved on this device — it'll go to Gmail when you're back online") }
+            return nil
+        }
+        guard let ids = await pushDraftToGmail(d) else {
+            if !quiet { flash("Draft saved on this device — Gmail couldn't be reached") }
+            return nil
+        }
+        try? await db.markLocalDraftPushed(id: d.localId, gmailDraftId: ids.draftId,
+                                            draftMessageId: ids.messageId,
+                                            contentUpdatedAt: savedAt)
+        await refreshDraftCount()
+        if !quiet {
+            flash("Draft saved")
+            syncNow()
+        }
+        return ids
+    }
+
+    /// One attempt to put this content in Gmail's Drafts. nil on any failure;
+    /// the caller decides what that means for the local copy.
+    private func pushDraftToGmail(_ d: ComposeDraft) async -> (draftId: String, messageId: String)? {
         do {
             let raw = MimeBuilder.build(
                 fromEmail: accountEmail(d.accountId),
@@ -896,13 +1100,15 @@ final class AppModel: ObservableObject {
             if result == nil {
                 result = try await client.createDraft(raw: raw, threadId: d.threadId)
             }
-            if !quiet {
-                flash("Draft saved")
-                syncNow()
-            }
             return result
         } catch {
-            lastError = "Save draft failed: \(error.localizedDescription)"
+            try? await db.recordLocalDraftPushFailure(
+                id: d.localId, error: error.localizedDescription)
+            // Offline is not an error the user needs told about — the footer
+            // already says so, and the draft is safe locally.
+            if SendFailure.disposition(for: error) == .permanent {
+                lastError = "Save draft failed: \(error.localizedDescription)"
+            }
             return nil
         }
     }
@@ -915,6 +1121,10 @@ final class AppModel: ObservableObject {
         Task {
             var snapshot = await composeDraft(messageId: messageId, in: thread)
             snapshot?.draftMessageId = ""
+            // The local copy goes whatever Gmail says: the user discarded
+            // this draft, so it must not come back on the next flush.
+            try? await db.deleteLocalDraft(id: LocalDraft.id(forGmailMessage: messageId))
+            await refreshDraftCount()
             do {
                 let client = accountStore.client(for: thread.accountId)
                 try await client.deleteDraft(messageId: messageId)
@@ -1010,12 +1220,19 @@ final class AppModel: ObservableObject {
             attachments: draft.attachments,
             inReplyTo: draft.inReplyTo, references: draft.references,
             draftMessageId: draft.draftMessageId,
+            localDraftId: draft.localId,
             sendAt: sendAt)
         Task {
             do {
                 try await outbox.schedule(item)
+                outboxSummary = await outbox.summary()
                 if date == nil {
                     undoToast = (item.id, sendAt, draft)
+                    // Offline the message is in the queue, not on its way —
+                    // say so, or the undo toast reads as "sent".
+                    if !NetworkMonitor.shared.isOnline {
+                        flash("Queued — it'll send when you're back online")
+                    }
                 } else {
                     syncStatus = "Scheduled for \(sendAt.formatted(date: .abbreviated, time: .shortened))"
                     Task {

@@ -25,6 +25,57 @@ struct ComposeDraft: Identifiable {
     var references: String = ""
     var draftMessageId: String = ""  // Gmail draft being edited ("" if new)
     var gmailDraftId: String = ""    // stable draft id, learned on first save this session
+    /// Key of this draft's row in `local_draft`, stable across relaunches.
+    ///
+    /// `id` is a fresh UUID per value and so can't address the stored copy: a
+    /// draft reopened after a restart would save as a second one. A draft
+    /// opened from Gmail derives this from its message id for the same
+    /// reason.
+    var localId: String = UUID().uuidString
+
+    /// The durable form of everything above, for the local store.
+    var payload: DraftPayload {
+        DraftPayload(accountId: accountId, to: to, cc: cc, bcc: bcc,
+                     subject: subject, body: body, bodyHTML: bodyHTML,
+                     attachments: attachments,
+                     quotedText: quotedText, quotedHTML: quotedHTML,
+                     threadId: threadId, inReplyTo: inReplyTo, references: references)
+    }
+
+    init(accountId: String, to: String = "", cc: String = "", bcc: String = "",
+         subject: String = "", body: String = "", bodyHTML: String = "",
+         attachments: [ComposeAttachment] = [],
+         quotedText: String = "", quotedHTML: String? = nil,
+         threadId: String? = nil, inReplyTo: String = "", references: String = "",
+         draftMessageId: String = "", gmailDraftId: String = "",
+         localId: String = UUID().uuidString) {
+        self.accountId = accountId
+        self.to = to
+        self.cc = cc
+        self.bcc = bcc
+        self.subject = subject
+        self.body = body
+        self.bodyHTML = bodyHTML
+        self.attachments = attachments
+        self.quotedText = quotedText
+        self.quotedHTML = quotedHTML
+        self.threadId = threadId
+        self.inReplyTo = inReplyTo
+        self.references = references
+        self.draftMessageId = draftMessageId
+        self.gmailDraftId = gmailDraftId
+        self.localId = localId
+    }
+
+    /// Reopens a draft from its stored copy — the restart path.
+    init(payload: DraftPayload, localId: String) {
+        self.init(accountId: payload.accountId, to: payload.to, cc: payload.cc,
+                  bcc: payload.bcc, subject: payload.subject, body: payload.body,
+                  bodyHTML: payload.bodyHTML, attachments: payload.attachments,
+                  quotedText: payload.quotedText, quotedHTML: payload.quotedHTML,
+                  threadId: payload.threadId, inReplyTo: payload.inReplyTo,
+                  references: payload.references, localId: localId)
+    }
 }
 
 struct ComposeView: View {
@@ -273,8 +324,14 @@ struct ComposeView: View {
             #if os(macOS)
             ComposeWindowHost.shared.willClose = { autosaveIfDirty() }
             #endif
+            // Hands-off signal to the background draft push while this
+            // composer owns the row.
+            model.beginEditing(localDraftId: draft.localId)
         }
-        .onDisappear { autosaveIfDirty() }
+        .onDisappear {
+            autosaveIfDirty()
+            model.endEditing(localDraftId: draft.localId)
+        }
         .task {
             // Periodic autosave, torn down with the view.
             while !Task.isCancelled {
@@ -317,8 +374,12 @@ struct ComposeView: View {
                 // message id is new after every update.
                 draft.gmailDraftId = ids.draftId
                 draft.draftMessageId = ids.messageId
-            } else {
-                savedFingerprint = ""  // failed — retry on the next tick
+            } else if model.isOnline {
+                // Reached for and refused by Gmail — retry on the next tick.
+                // Offline there is nothing to retry: the text is already
+                // saved locally and the reconnect pushes it, so leaving the
+                // fingerprint set stops a pointless attempt every 30 s.
+                savedFingerprint = ""
             }
         }
     }

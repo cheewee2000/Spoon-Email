@@ -167,9 +167,17 @@ public struct OutboxItem: Codable, Sendable, Hashable, FetchableRecord, Persista
     public var inReplyTo: String     // Message-ID header of replied-to message ("" if new)
     public var references: String
     public var draftMessageId: String // Gmail message id of a draft this send replaces ("" if none)
+    /// `local_draft.id` this send came from ("" if none). Delivering the
+    /// message retires that row, so a draft queued offline and then sent
+    /// isn't pushed back to Gmail as a draft afterwards.
+    public var localDraftId: String
     public var sendAt: Date
     public var state: String         // "scheduled" | "sending" | "failed"
     public var lastError: String?
+    /// Delivery attempts made so far. Drives the retry backoff, and the cap
+    /// past which a send stops retrying on its own and waits for the link to
+    /// come back (or for the user to retry it).
+    public var attempts: Int
 
     public init(id: String = UUID().uuidString, accountId: String, threadId: String?,
                 toList: String, ccList: String, bccList: String, subject: String,
@@ -177,7 +185,9 @@ public struct OutboxItem: Codable, Sendable, Hashable, FetchableRecord, Persista
                 quotedText: String = "", quotedHTML: String? = nil,
                 attachments: [ComposeAttachment] = [],
                 inReplyTo: String = "", references: String = "", draftMessageId: String = "",
-                sendAt: Date, state: String = "scheduled", lastError: String? = nil) {
+                localDraftId: String = "",
+                sendAt: Date, state: String = "scheduled", lastError: String? = nil,
+                attempts: Int = 0) {
         self.id = id
         self.accountId = accountId
         self.threadId = threadId
@@ -193,10 +203,16 @@ public struct OutboxItem: Codable, Sendable, Hashable, FetchableRecord, Persista
         self.inReplyTo = inReplyTo
         self.references = references
         self.draftMessageId = draftMessageId
+        self.localDraftId = localDraftId
         self.sendAt = sendAt
         self.state = state
         self.lastError = lastError
+        self.attempts = attempts
     }
+
+    /// Waiting to go out, as opposed to having given up. The UI says "queued"
+    /// for these rather than showing the user a failure they can't act on.
+    public var isQueued: Bool { state == "scheduled" || state == "sending" }
 }
 
 /// A queued local mutation to replay against Gmail (archive, read, star…).
