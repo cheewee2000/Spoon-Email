@@ -90,6 +90,11 @@ struct MailboxPager: View {
                 }
             }
         }
+        // The sidebar carries the status line and the version on the Mac, and
+        // the phone has no sidebar — so every flash() the app made ("Send
+        // cancelled", "Taken out of the queue") went nowhere, which is how a
+        // working action came to look like a dead one. Put it on the phone.
+        .safeAreaInset(edge: .bottom, spacing: 0) { PhoneStatusBar() }
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $searchText, prompt: "Search all mail")
         .onChange(of: searchText) {
@@ -523,6 +528,35 @@ private struct LeftPan: UIGestureRecognizerRepresentable {
             while let s = list, !(s is UIScrollView) { list = s.superview }
             return view.convert(CGPoint.zero, to: list).x < 40
         }
+    }
+}
+
+
+
+/// Status line for the phone: whatever the app last said, the offline state if
+/// it is more pressing, and the build number when there is nothing to report —
+/// so "which version am I on" is answerable without a Mac.
+private struct PhoneStatusBar: View {
+    @EnvironmentObject private var model: AppModel
+    @ObservedObject private var status = AppModel.shared.status
+
+    private var version: String {
+        let i = Bundle.main.infoDictionary
+        return "v" + (i?["CFBundleShortVersionString"] as? String ?? "?")
+    }
+
+    var body: some View {
+        let line = model.offlineStatus ?? status.text ?? version
+        let speaking = model.offlineStatus != nil || status.text != nil
+        Text(line)
+            .font(CWT.caption)
+            .foregroundStyle(speaking ? CWT.ink : CWT.ink3)
+            .lineLimit(2)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .background(.bar)
+            .animation(.easeInOut(duration: 0.15), value: line)
     }
 }
 #endif
