@@ -6,5 +6,16 @@
 	<array>
 		<string>group.com.cwandt.spoon</string>
 	</array>
+	<!-- Lets Spoon appear in Settings › Apps › Default Apps › Mail. Apple
+	     gates this one: the App ID only carries it once the Default Email
+	     Handler request at
+	     https://developer.apple.com/contact/request/default-email-handler/
+	     is granted, and a build signed with it before then fails to install
+	     ("provisioning profile doesn't include com.apple.developer.mail-app").
+	     The mailto: handling it switches on is in place either way, so a
+	     build without the grant behaves exactly as it did — it just can't be
+	     picked as the default. -->
+	<key>com.apple.developer.mail-app</key>
+	<true/>
 </dict>
 </plist>

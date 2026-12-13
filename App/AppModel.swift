@@ -775,13 +775,12 @@ final class AppModel: ObservableObject {
             lastError = "Add an account first."
             return
         }
-        let c = URLComponents(url: url, resolvingAgainstBaseURL: false)
-        let q = { (name: String) in
-            c?.queryItems?.first { $0.name.lowercased() == name }?.value ?? ""
-        }
+        guard let link = MailtoLink.parse(url) else { return }
         draft = ComposeDraft(accountId: account.id,
-                             to: c?.path.removingPercentEncoding ?? "",
-                             cc: q("cc"), bcc: q("bcc"), subject: q("subject"))
+                             to: link.to, cc: link.cc, bcc: link.bcc,
+                             // bodyHTML stays empty: the composer builds its
+                             // rich body from the plain text when it is.
+                             subject: link.subject, body: link.body)
     }
 
     func reply(to thread: MailThread, all: Bool) {

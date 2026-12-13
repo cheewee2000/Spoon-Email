@@ -198,3 +198,64 @@ final class OfflineTests: XCTestCase {
         }
     }
 }
+
+/// Being the system's default mail app means every mailto: link on the
+/// device arrives in the composer, written by whoever authored it.
+final class MailtoLinkTests: XCTestCase {
+
+    private func parse(_ s: String) -> MailtoLink? {
+        guard let url = URL(string: s) else { return nil }
+        return MailtoLink.parse(url)
+    }
+
+    func testPlainRecipient() {
+        XCTAssertEqual(parse("mailto:jo@x.com"), MailtoLink(to: "jo@x.com"))
+    }
+
+    func testBlankLinkOpensAnEmptyMessage() {
+        XCTAssertEqual(parse("mailto:"), MailtoLink())
+    }
+
+    func testSubjectCcBccAndBody() {
+        let link = parse("mailto:jo@x.com?subject=Hi%20there&cc=a@b.com&bcc=c@d.com&body=Line%20one")
+        XCTAssertEqual(link?.to, "jo@x.com")
+        XCTAssertEqual(link?.subject, "Hi there")
+        XCTAssertEqual(link?.cc, "a@b.com")
+        XCTAssertEqual(link?.bcc, "c@d.com")
+        XCTAssertEqual(link?.body, "Line one", "the body used to be dropped")
+    }
+
+    func testRecipientsInTheQueryJoinThoseInThePath() {
+        XCTAssertEqual(parse("mailto:a@b.com?to=c@d.com")?.to, "a@b.com, c@d.com")
+        XCTAssertEqual(parse("mailto:?to=c@d.com")?.to, "c@d.com",
+                       "a link with no path at all is legal")
+    }
+
+    func testMultipleRecipientsAndRepeatedHeaders() {
+        XCTAssertEqual(parse("mailto:a@b.com,c@d.com")?.to, "a@b.com, c@d.com")
+        XCTAssertEqual(parse("mailto:a@b.com?cc=x@y.com&cc=z@y.com")?.cc, "x@y.com, z@y.com",
+                       "repeats are additive, not last-one-wins")
+    }
+
+    func testHeaderNamesAreCaseInsensitive() {
+        let link = parse("mailto:a@b.com?SUBJECT=Shout&Cc=x@y.com")
+        XCTAssertEqual(link?.subject, "Shout")
+        XCTAssertEqual(link?.cc, "x@y.com")
+    }
+
+    func testTrailingAndEmptyFieldsAreTidiedAway() {
+        XCTAssertEqual(parse("mailto:a@b.com,")?.to, "a@b.com")
+        XCTAssertEqual(parse("mailto:a@b.com?cc=&subject=S")?.cc, "")
+    }
+
+    func testQuotedDisplayNameWithACommaSurvives() {
+        XCTAssertEqual(parse("mailto:%22Doe,%20John%22%20%3Cj@x.com%3E")?.to,
+                       "\"Doe, John\" <j@x.com>",
+                       "the comma is part of the name, not a second recipient")
+    }
+
+    func testNonMailtoURLIsRejected() {
+        XCTAssertNil(parse("https://example.com"))
+        XCTAssertNil(parse("spoon://thread/1"))
+    }
+}

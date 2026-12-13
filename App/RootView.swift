@@ -473,6 +473,20 @@ struct RootView: View {
                 model.block(t, wholeDomain: true)
             })
         }
+        #if os(iOS)
+        // iOS has no API to make an app the default — only the user can, in
+        // Settings. (UIApplicationCategory covers web browsers alone, so the
+        // app can't even read back whether it won.) This is the deep link.
+        actions.append(PaletteAction("Default Mail App Settings…", systemImage: "envelope.badge.shield.half.filled") {
+            let target: URL? = {
+                if #available(iOS 18.3, *) {
+                    return URL(string: UIApplication.openDefaultApplicationsSettingsURLString)
+                }
+                return URL(string: UIApplication.openSettingsURLString)
+            }()
+            if let target { UIApplication.shared.open(target) }
+        })
+        #endif
         actions.append(PaletteAction("Google Client ID…", systemImage: "key") {
             model.showClientSetup = true
         })
