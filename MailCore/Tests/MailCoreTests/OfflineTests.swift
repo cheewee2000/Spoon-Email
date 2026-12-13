@@ -309,6 +309,102 @@ final class OfflineTests: XCTestCase {
                        "send later still means later")
     }
 
+    // MARK: - Unsent mail in the Drafts mailbox
+
+    private func gmailDraftThread(_ db: AppDatabase, id: String, at date: Date) async throws {
+        try await db.writer.write { db in
+            try MailThread(accountId: "acct", id: id, subject: "from gmail", snippet: "",
+                           lastDate: date, isUnread: false, isStarred: false,
+                           participants: "them@example.com", messageCount: 1,
+                           category: "other", hasDraft: true, hasAttachments: false).insert(db)
+            try db.execute(sql: """
+                INSERT INTO thread_label (accountId, threadId, labelId) VALUES (?, ?, ?)
+                """, arguments: ["acct", id, GmailLabels.draft])
+        }
+    }
+
+    func testDraftsShowsGmailDraftsQueuedSendsAndDeviceOnlyDrafts() async throws {
+        let db = try AppDatabase.inMemory()
+        try await db.writer.write { db in try Account(id: "acct", email: "me@example.com").insert(db) }
+        let now = Date()
+        try await gmailDraftThread(db, id: "t1", at: now.addingTimeInterval(-300))
+        try await queue(db, id: "q1", state: "scheduled", sendAt: now.addingTimeInterval(-60))
+        try await queue(db, id: "f1", state: "failed", sendAt: now.addingTimeInterval(-120))
+        try await db.saveLocalDraft(id: "d1", accountId: "acct",
+                                    payload: payload("on a train", to: "her@example.com"),
+                                    at: now.addingTimeInterval(-30))
+
+        let rows = try await db.writer.read { db in try MailboxFilter.drafts.fetch(db) }
+
+        XCTAssertEqual(rows.map(\.id),
+                       ["pending:localDraft:d1", "pending:queued:q1", "pending:failed:f1", "t1"],
+                       "everything unsent, most recently touched first")
+        XCTAssertEqual(rows.map(\.pendingKind),
+                       [.localDraft, .queued, .failed, nil],
+                       "and each marked for what it is")
+        XCTAssertEqual(rows[0].pendingSourceId, "d1")
+        XCTAssertEqual(rows[1].pendingSourceId, "q1", "the row knows which outbox item it is")
+        XCTAssertEqual(rows[0].participants, "her@example.com")
+        XCTAssertEqual(rows[0].snippet, "on a train", "the text he went looking for")
+        XCTAssertTrue(rows.allSatisfy(\.hasDraft), "none of these has been sent")
+    }
+
+    func testDraftsDoesNotShowTheSameMessageTwice() async throws {
+        let db = try AppDatabase.inMemory()
+        // Gmail has a copy of this one: it is already a row by its label.
+        try await db.saveLocalDraft(id: "d1", accountId: "acct", payload: payload("pushed"))
+        try await db.writer.write { db in
+            try db.execute(sql: "UPDATE local_draft SET draftMessageId = 'm1' WHERE id = 'd1'")
+        }
+        // And this one has been handed to the outbox, which has its own row.
+        try await db.saveLocalDraft(id: "d2", accountId: "acct", payload: payload("queued"))
+        let item = OutboxItem(id: "q1", accountId: "acct", threadId: nil,
+                              toList: "a@b.com", ccList: "", bccList: "",
+                              subject: "s", bodyText: "queued", localDraftId: "d2",
+                              sendAt: Date())
+        try await db.writer.write { db in try item.save(db) }
+
+        let rows = try await db.writer.read { db in try MailThread.pendingDrafts(db) }
+
+        XCTAssertEqual(rows.map(\.id), ["pending:queued:q1"],
+                       "one row per message, not three")
+    }
+
+    func testAnEmptyDeviceDraftIsNotAnUnsentMessage() async throws {
+        let db = try AppDatabase.inMemory()
+        try await db.saveLocalDraft(id: "d1", accountId: "acct",
+                                    payload: DraftPayload(accountId: "acct", subject: "Re: hi"))
+
+        let rows = try await db.writer.read { db in try MailThread.pendingDrafts(db) }
+
+        XCTAssertTrue(rows.isEmpty, "an untouched reply isn't something he wrote")
+    }
+
+    func testWithdrawHandsAQueuedSendBackAndEmptiesTheQueue() async throws {
+        let db = try AppDatabase.inMemory()
+        try await queue(db, id: "q1", state: "failed")
+        let (outbox, _) = onlineOutbox(db)
+
+        let item = await outbox.withdraw(id: "q1")
+
+        XCTAssertEqual(item?.id, "q1")
+        XCTAssertEqual(item?.bodyText, "b", "the content comes back for the composer")
+        let summary = try await db.writer.read { db in try OutboxSummary.fetch(db) }
+        XCTAssertTrue(summary.isEmpty, "it is a draft now, not a send")
+    }
+
+    func testWithdrawLeavesASendThatIsAlreadyGoingOut() async throws {
+        let db = try AppDatabase.inMemory()
+        try await queue(db, id: "q1", state: "sending")
+        let (outbox, _) = onlineOutbox(db)
+
+        let item = await outbox.withdraw(id: "q1")
+
+        XCTAssertNil(item, "it may well land; withdrawing it is how a queue loses mail")
+        let back = try await self.item(db, id: "q1")
+        XCTAssertEqual(back.state, "sending")
+    }
+
     func testMigrationAddsOfflineColumnsToAnExistingDatabase() throws {
         // v19 rows predate the offline work: the new columns must arrive with
         // defaults rather than needing a wipe.

@@ -141,6 +141,25 @@ public actor OutboxManager {
         }) ?? 0
     }
 
+    /// Takes a waiting or given-up send out of the queue and hands it back,
+    /// so the app can reopen it in the composer.
+    ///
+    /// This is the way out of the outbox for a message the user went looking
+    /// for in Drafts and found queued: `cancel` only covers the undo window,
+    /// and a send backing off against a weak link is past it. A send already
+    /// in flight is left alone — it may well land, and withdrawing it would
+    /// be the one way this queue could lose a message.
+    public func withdraw(id: String) async -> OutboxItem? {
+        let item = try? await db.writer.write { db -> OutboxItem? in
+            guard let item = try OutboxItem.fetchOne(db, key: id),
+                  item.state == "scheduled" || item.state == "failed" else { return nil }
+            try db.execute(sql: "DELETE FROM outbox WHERE id = ?", arguments: [id])
+            return item
+        }
+        if item != nil { await publishSummary() }
+        return item ?? nil
+    }
+
     /// Puts a given-up send back in the queue — the user asking again, or the
     /// app deciding a changed condition (a fresh sign-in) deserves one.
     public func retry(id: String) async {

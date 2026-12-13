@@ -517,6 +517,7 @@ final class AppModel: ObservableObject {
     /// Back to the inbox from Archived (or anywhere else).
     /// Gmail's "Not spam": drop SPAM and put the thread back in the inbox.
     func notSpam(_ thread: MailThread) {
+        guard !isPendingRow(thread) else { return }
         ThreadListModel.hideEverywhere(thread.key)
         pushUndo("Not Spam") { [weak self] in
             guard let self else { return }
@@ -596,7 +597,13 @@ final class AppModel: ObservableObject {
 
     // MARK: - Thread actions
 
+    /// A Drafts row that isn't a Gmail thread (a queued send, a draft only
+    /// this device has). Gmail has never heard of its id, so every triage
+    /// action has to leave it alone — the composer is its only verb.
+    private func isPendingRow(_ thread: MailThread) -> Bool { thread.pendingKind != nil }
+
     func archive(_ thread: MailThread) {
+        guard !isPendingRow(thread) else { return }
         ThreadListModel.hideEverywhere(thread.key)
         pushUndo("Archive") { [weak self] in
             guard let self else { return }
@@ -613,6 +620,7 @@ final class AppModel: ObservableObject {
     /// opened — that isn't a decision you made, and letting it onto the stack
     /// would bury the archive you actually want ⌘Z to reverse.
     func markRead(_ thread: MailThread, read: Bool, recordUndo: Bool = true) {
+        guard !isPendingRow(thread) else { return }
         let wasUnread = thread.isUnread
         if recordUndo {
             pushUndo(read ? "Mark Read" : "Mark Unread") { [weak self] in
@@ -628,6 +636,7 @@ final class AppModel: ObservableObject {
     }
 
     func toggleStar(_ thread: MailThread) {
+        guard !isPendingRow(thread) else { return }
         let wasStarred = thread.isStarred
         pushUndo(wasStarred ? "Unstar" : "Star") { [weak self] in
             guard let self else { return }
@@ -643,6 +652,7 @@ final class AppModel: ObservableObject {
     /// "Open" = awaiting a reply / act on later. Lives in the Open mailbox
     /// instead of the inbox views until archived or toggled back.
     func toggleOpen(_ thread: MailThread) {
+        guard !isPendingRow(thread) else { return }
         let wasOpen = thread.isOpen
         pushUndo(wasOpen ? "Close" : "Open") { [weak self] in
             guard let self else { return }
@@ -1004,16 +1014,80 @@ final class AppModel: ObservableObject {
     func resumeNewestLocalDraft() {
         Task {
             let rows = (try? await db.allLocalDrafts()) ?? []
-            guard let row = rows.first(where: { $0.needsPush }),
-                  let payload = row.decodedPayload else {
+            guard let row = rows.first(where: { $0.needsPush }) else {
                 flash("No drafts waiting on this device")
                 await refreshDraftCount()
                 return
             }
-            var d = ComposeDraft(payload: payload, localId: row.id)
-            d.gmailDraftId = row.gmailDraftId
-            d.draftMessageId = row.draftMessageId
+            open(localDraft: row)
+        }
+    }
+
+    /// Opens one named draft from this device — the Drafts row for it.
+    func resumeLocalDraft(id: String) {
+        Task {
+            guard let row = (try? await db.localDraft(id: id)) ?? nil else {
+                flash("That draft is no longer on this device")
+                await refreshDraftCount()
+                return
+            }
+            open(localDraft: row)
+        }
+    }
+
+    private func open(localDraft row: LocalDraft) {
+        guard let payload = row.decodedPayload else {
+            flash("That draft couldn't be read back")
+            return
+        }
+        var d = ComposeDraft(payload: payload, localId: row.id)
+        d.gmailDraftId = row.gmailDraftId
+        d.draftMessageId = row.draftMessageId
+        draft = d
+    }
+
+    /// A row in Drafts that isn't a Gmail thread: opens it rather than
+    /// handing it to the reader, which has no messages to show for it.
+    /// Returns false for an ordinary thread, which the caller then selects.
+    @discardableResult
+    func openPendingRow(_ thread: MailThread) -> Bool {
+        guard let kind = thread.pendingKind, let sourceId = thread.pendingSourceId else {
+            return false
+        }
+        switch kind {
+        case .localDraft:
+            resumeLocalDraft(id: sourceId)
+        case .queued, .failed:
+            editQueuedSend(id: sourceId)
+        }
+        return true
+    }
+
+    /// Pulls a queued or failed send back out of the outbox and into the
+    /// composer. The message stops being on its way the moment it opens, so
+    /// say that plainly — the user asked to look at it, and finding it
+    /// editable is the proof it was never lost.
+    func editQueuedSend(id: String) {
+        Task {
+            guard let item = await outbox.withdraw(id: id) else {
+                flash("That message has already gone out")
+                outboxSummary = await outbox.summary()
+                return
+            }
+            outboxSummary = await outbox.summary()
+            var d = ComposeDraft(
+                accountId: item.accountId, to: item.toList, cc: item.ccList,
+                bcc: item.bccList, subject: item.subject, body: item.bodyText,
+                bodyHTML: item.bodyHTML, attachments: item.attachments,
+                quotedText: item.quotedText, quotedHTML: item.quotedHTML,
+                threadId: item.threadId, inReplyTo: item.inReplyTo,
+                references: item.references, draftMessageId: item.draftMessageId)
+            if !item.localDraftId.isEmpty { d.localId = item.localDraftId }
             draft = d
+            // Out of the queue it is a draft like any other, so it needs the
+            // durable copy a draft has.
+            await persistDraft(d, quiet: true)
+            flash("Taken out of the queue — it's a draft again")
         }
     }
 
@@ -1658,6 +1732,7 @@ final class AppModel: ObservableObject {
     /// Animated selection change: the reader slides the way you moved,
     /// judged from where the two threads sit in the visible list.
     func select(_ thread: MailThread?) {
+        if let thread, openPendingRow(thread) { return }
         let threads = activeList?.threads ?? []
         if let sel = selectedThread, let new = thread,
            let a = threads.firstIndex(where: { $0.key == sel.key }),

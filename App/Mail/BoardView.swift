@@ -378,6 +378,9 @@ private struct BoardColumn: View {
                 LazyVStack(spacing: 0) {
                     ForEach(list.threads, id: \.key) { thread in
                         Button {
+                            // Drafts' queued sends and device-only drafts
+                            // open in the composer — see openPendingRow.
+                            if model.openPendingRow(thread) { return }
                             if focused {
                                 model.select(thread)
                             } else {

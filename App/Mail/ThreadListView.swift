@@ -21,7 +21,17 @@ struct ThreadListView: View {
     private var threadList: some View {
         List(selection: Binding(
             get: { selection?.key },
-            set: { key in selection = listModel.threads.first { $0.key == key } }
+            set: { key in
+                guard let hit = listModel.threads.first(where: { $0.key == key }) else {
+                    selection = nil
+                    return
+                }
+                // A queued send or a local draft opens in the composer: the
+                // reader has no messages to show for a row that isn't a
+                // thread, which is how one looked lost.
+                if model.openPendingRow(hit) { return }
+                selection = hit
+            }
         )) {
             ForEach(listModel.threads, id: \.key) { thread in
                 ThreadRow(thread: thread, accountColor: model.accountColor(thread.accountId))
@@ -196,7 +206,15 @@ struct ThreadRow: View {
                             .font(CWT.font(10))
                             .foregroundStyle(CWT.ink3)
                     }
-                    if thread.hasDraft {
+                    if let kind = thread.pendingKind {
+                        // Drafts holds three kinds of unsent message now, and
+                        // which one this is decides what tapping it does —
+                        // so the row has to say.
+                        Tag(text: kind.badge,
+                            color: kind == .failed ? CWT.red : CWT.orange,
+                            inverted: kind == .failed)
+                            .help(kind.help)
+                    } else if thread.hasDraft {
                         // A word-sized badge crowded out the sender on every
                         // row in Drafts, where every row has one; the dot says
                         // the same thing at a glance.

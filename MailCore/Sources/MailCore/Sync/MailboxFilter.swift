@@ -108,8 +108,16 @@ public enum MailboxFilter: Hashable, Sendable {
                 \(order)
                 """, arguments: [GmailLabels.sent])
         case .drafts:
-            return try MailThread.fetchAll(db, sql: "SELECT t.* \(plainJoin) \(order)",
-                                           arguments: [GmailLabels.draft])
+            // Drafts is where a person looks for anything they wrote and
+            // didn't send, so it holds all three kinds: Gmail's drafts, the
+            // ones only this device has yet, and whatever the outbox is
+            // still carrying. The rows that aren't threads are synthesised
+            // (see MailThread.pendingDrafts) and marked in the list.
+            let gmail = try MailThread.fetchAll(db, sql: "SELECT t.* \(plainJoin) \(order)",
+                                                arguments: [GmailLabels.draft])
+            let pending = try MailThread.pendingDrafts(db, limit: limit)
+            guard !pending.isEmpty else { return gmail }
+            return Array((pending + gmail).sorted { $0.lastDate > $1.lastDate }.prefix(limit))
         case .archived:
             // Gmail's "All Mail minus Inbox": anything out of the inbox that
             // isn't trashed, spam, or an unsent draft. Sent threads you've

@@ -370,6 +370,9 @@ private struct ThreadPageList: View {
         List {
             ForEach(list.threads, id: \.key) { thread in
                 Button {
+                    // A queued send or a draft only this device has opens in
+                    // the composer, not the reader — see openPendingRow.
+                    if model.openPendingRow(thread) { return }
                     // Beside the list the reader slides between threads, as
                     // on the Mac; a push brings its own animation.
                     if split { model.select(thread) } else { model.selectedThread = thread }
