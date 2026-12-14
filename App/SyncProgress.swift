@@ -23,12 +23,17 @@ final class SyncProgress: ObservableObject {
     /// Accounts whose history is still being walked → threads stored so far.
     /// An account absent from this map has its full history.
     @Published private(set) var backfilling: [String: Int] = [:]
+    /// Gmail's thread count per account, asked once per launch: what
+    /// "so far" is out of.
+    @Published private(set) var totals: [String: Int] = [:]
 
     private let db: AppDatabase
+    private let total: (String) async -> Int?
     private var cancellable: AnyDatabaseCancellable?
 
-    init(db: AppDatabase) {
+    init(db: AppDatabase, total: @escaping (String) async -> Int?) {
         self.db = db
+        self.total = total
         let observation = ValueObservation.trackingConstantRegion { db in
             // The page token is in the value, not just the filter, so each
             // page's write delivers a change and the counts move.
@@ -54,6 +59,21 @@ final class SyncProgress: ObservableObject {
     /// Threads stored for an account mid-backfill, `nil` once it's complete.
     func threadsSoFar(_ accountId: String) -> Int? { backfilling[accountId] }
 
+    /// Roughly how many threads an account has still to fetch; `nil` when
+    /// it's complete or Gmail hasn't said how big the mailbox is. Gmail's
+    /// total may count spam and trash, which the backfill skips, so this is
+    /// approximate and the marker clearing is what says "done".
+    func threadsLeft(_ accountId: String) -> Int? {
+        guard let soFar = backfilling[accountId], let total = totals[accountId] else { return nil }
+        return max(0, total - soFar)
+    }
+
+    /// The same, across every account still fetching.
+    var threadsLeft: Int? {
+        let left = backfilling.keys.compactMap(threadsLeft)
+        return left.isEmpty ? nil : left.reduce(0, +)
+    }
+
     private func recount(_ ids: [String]) {
         guard !ids.isEmpty else { backfilling = [:]; return }
         Task { [db] in
@@ -66,6 +86,9 @@ final class SyncProgress: ObservableObject {
                 return out
             }) ?? [:]
             await MainActor.run { self.backfilling = counts }
+            for id in ids where self.totals[id] == nil {
+                if let n = await self.total(id) { self.totals[id] = n }
+            }
         }
     }
 }

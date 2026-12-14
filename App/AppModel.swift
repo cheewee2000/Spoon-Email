@@ -166,7 +166,9 @@ final class AppModel: ObservableObject {
         accountStore = AccountStore(db: db, config: GoogleOAuthConfig(clientIDProvider: { Config.googleClientID }))
         syncEngine = SyncEngine(db: db, tokens: accountStore.tokens)
         outbox = OutboxManager(db: db, tokens: accountStore.tokens)
-        syncProgress = SyncProgress(db: db)
+        syncProgress = SyncProgress(db: db) { [tokens = accountStore.tokens] id in
+            try? await GmailClient(accountId: id, tokens: tokens, background: true).profile().threadsTotal
+        }
         notifier.start()
         notifier.onOpenThread = { [weak self] accountId, threadId in
             self?.openThread(accountId: accountId, threadId: threadId)

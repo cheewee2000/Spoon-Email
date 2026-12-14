@@ -539,6 +539,7 @@ private struct LeftPan: UIGestureRecognizerRepresentable {
 private struct PhoneStatusBar: View {
     @EnvironmentObject private var model: AppModel
     @ObservedObject private var status = AppModel.shared.status
+    @ObservedObject private var progress = AppModel.shared.syncProgress
 
     private var version: String {
         let i = Bundle.main.infoDictionary
@@ -548,11 +549,21 @@ private struct PhoneStatusBar: View {
     var body: some View {
         let line = model.offlineStatus ?? status.text ?? version
         let speaking = model.offlineStatus != nil || status.text != nil
-        Text(line)
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(line)
+                .foregroundStyle(speaking ? CWT.ink : CWT.ink3)
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            // Always on while any account is still fetching history: the
+            // line beside it goes quiet between chunks, which read as done.
+            if let left = progress.threadsLeft {
+                Text("~\(left.formatted()) to sync")
+                    .foregroundStyle(CWT.ink3)
+                    .lineLimit(1)
+                    .monospacedDigit()
+            }
+        }
             .font(CWT.caption)
-            .foregroundStyle(speaking ? CWT.ink : CWT.ink3)
-            .lineLimit(2)
-            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
             .background(.bar)

@@ -21,6 +21,10 @@ public struct GmailClient: Sendable {
     public struct Profile: Decodable, Sendable {
         public let emailAddress: String
         public let historyId: String
+        /// "The total number of threads in the mailbox." Gmail doesn't say
+        /// whether spam and trash count; backfill skips both, so as a
+        /// backfill target this is approximate.
+        public let threadsTotal: Int?
     }
 
     public func profile() async throws -> Profile {

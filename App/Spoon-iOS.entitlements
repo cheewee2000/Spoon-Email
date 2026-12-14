@@ -6,20 +6,14 @@
 	<array>
 		<string>group.com.cwandt.spoon</string>
 	</array>
-	<!-- Lets Spoon appear in Settings › Apps › Default Apps › Mail. Apple
-	     gates this one: the App ID only carries it once the Default Email
-	     Handler request at
-	     https://developer.apple.com/contact/request/default-email-handler/
-	     is granted, and a build signed with it before then fails to install
-	     ("provisioning profile doesn't include com.apple.developer.mail-app").
-	     The mailto: handling it switches on is in place either way, so a
-	     build without the grant behaves exactly as it did — it just can't be
-	     picked as the default. -->
-	<!-- TEMPORARILY DISABLED for the OTA build of 2026-12-13: the App ID does
-	     not carry this entitlement yet, so signing fails with it present.
-	     Re-enable once the Default Email Handler request is granted. -->
-	<!--
-	<key>com.apple.developer.mail-app</key>
+	<!-- Lets Spoon appear in Settings › Apps › Default Apps › Email. Managed
+	     entitlement: the Account Holder requests it at
+	     https://developer.apple.com/contact/request/default-mail-client
+	     OFF until Apple grants it — verified 2026-12-13 that signing fails with
+	     it on ("Entitlement com.apple.developer.mail-client not found"). Once
+	     granted: enable it on the App ID (Additional Capabilities), then
+	     uncomment the two lines below.
+	<key>com.apple.developer.mail-client</key>
 	<true/>
 	-->
 </dict>

@@ -298,10 +298,13 @@ struct RailIcon: View {
     /// mail is composed from.
     var trailingSymbol: String?
     var trailingTint: Color?
+    /// Short note before the marker — an account's threads still to fetch.
+    var trailingText: String?
     @Environment(\.railExpanded) private var expanded
 
     init(_ title: String, systemImage: String, tint: Color? = nil, badge: Int = 0,
-         trailingSymbol: String? = nil, trailingTint: Color? = nil) {
+         trailingSymbol: String? = nil, trailingTint: Color? = nil, trailingText: String? = nil) {
+        self.trailingText = trailingText
         self.title = title
         self.systemImage = systemImage
         self.tint = tint
@@ -329,6 +332,13 @@ struct RailIcon: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
             Spacer(minLength: 4)
+            if let trailingText {
+                Text(trailingText)
+                    .font(CWT.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(CWT.ink3)
+                    .fixedSize()
+            }
             if let trailingSymbol { marker(trailingSymbol) }
             if badge > 0 { badgeLabel }
         }

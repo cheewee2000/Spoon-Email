@@ -782,7 +782,8 @@ struct AccountsSection: View {
                          trailingSymbol: broken ? "exclamationmark.triangle.fill"
                                        : syncing != nil ? "clock.arrow.circlepath"
                                        : account.id == defaultComposeId ? "square.and.pencil" : nil,
-                         trailingTint: broken ? .orange : syncing != nil ? CWT.orange : nil)
+                         trailingTint: broken ? .orange : syncing != nil ? CWT.orange : nil,
+                         trailingText: progress.threadsLeft(account.id).map { "~\($0.formatted())" })
                 #if os(macOS)
                 .tag(MailboxFilter.account(account.id))
                 #else
@@ -800,7 +801,11 @@ struct AccountsSection: View {
                     // Not a command — the one place the count behind the
                     // rail's marker is written out, on both platforms.
                     if let syncing {
-                        Text("Syncing older mail — \(syncing.formatted()) threads so far")
+                        if let left = progress.threadsLeft(account.id) {
+                            Text("Syncing older mail — \(syncing.formatted()) threads so far, about \(left.formatted()) left")
+                        } else {
+                            Text("Syncing older mail — \(syncing.formatted()) threads so far")
+                        }
                     } else {
                         Text("Fully synced")
                     }
