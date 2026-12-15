@@ -1,4 +1,8 @@
 import Foundation
+import OSLog
+
+/// Read with: log show --predicate 'subsystem == "com.cwandt.spoon"'
+let spoonLog = Logger(subsystem: "com.cwandt.spoon", category: "gmail")
 
 /// Thin async Gmail REST client for one account. Handles auth headers,
 /// 401 → token refresh retry, and 429/5xx backoff.
@@ -100,6 +104,14 @@ public struct GmailClient: Sendable {
             case 401 where attempt <= 2:
                 forceRefresh = true
             case 403, 429, 500...599:
+                // Gmail's own words for the refusal (quota, scope, policy):
+                // the status code alone can't tell them apart.
+                if String(decoding: data, as: UTF8.self).contains("ateLimitExceeded") {
+                    await QuotaGate.shared.noteRefusal(account: accountId)
+                }
+                if attempt == 1 {
+                    spoonLog.notice("Gmail \(code) for \(accountId, privacy: .public) on \(method, privacy: .public) \(path, privacy: .public): \(String(decoding: data.prefix(1500), as: UTF8.self), privacy: .public)")
+                }
                 guard attempt <= 5 else {
                     throw MailError.http(code, String(data: data, encoding: .utf8) ?? "")
                 }
@@ -147,6 +159,19 @@ actor QuotaGate {
     private let window: TimeInterval = 60
     /// The quota is per Gmail account, so each keeps its own ledger.
     private var spent: [String: [(at: Date, cost: Int)]] = [:]
+
+    /// When Gmail last refused each account for spending past its limit.
+    /// This gate only sees its own spend; a refusal is the one sign that
+    /// other devices signed in to the same account are spending too.
+    private var refusedAt: [String: Date] = [:]
+    func noteRefusal(account: String) { refusedAt[account] = Date() }
+    /// True for two minutes after a refusal. Bulk old-mail work stands down
+    /// while it is: three devices each filling in years of mail used up the
+    /// whole allowance between them, and new mail and sends on every device
+    /// were refused for days.
+    func crowded(account: String) -> Bool {
+        refusedAt[account].map { Date().timeIntervalSince($0) < 120 } ?? false
+    }
 
     func acquire(account: String, cost: Int, cap: Int) async {
         while true {

@@ -17,6 +17,10 @@ public final class AppDatabase: Sendable {
         )
         let dir = support.appendingPathComponent("Spoon", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        do { try adoptImport(in: dir) } catch {
+            // Carry on with the database already here; the import stays put.
+            spoonLog.notice("Import not adopted: \(String(describing: error), privacy: .public)")
+        }
         var config = Configuration()
         config.prepareDatabase { db in
             // WAL + synchronous=NORMAL: a commit no longer waits on an fsync,
@@ -28,6 +32,42 @@ public final class AppDatabase: Sendable {
         let pool = try DatabasePool(path: dir.appendingPathComponent("mail.sqlite").path,
                                     configuration: config)
         return try AppDatabase(pool)
+    }
+
+    /// A database copied over from another device takes the place of the
+    /// local one. The Mac already holds years of mail that a new phone would
+    /// otherwise fetch thread by thread, for days, against a Gmail allowance
+    /// every device shares. It arrives as "import.sqlite", followed by
+    /// "import.ready" once the copy is whole — the app may well launch while
+    /// 20 GB is still on its way. Account ids must already be this device's.
+    /// What is queued here and nowhere else comes along: unsent mail, drafts
+    /// and label changes.
+    static func adoptImport(in dir: URL) throws {
+        let fm = FileManager.default
+        let incoming = dir.appendingPathComponent("import.sqlite")
+        let ready = dir.appendingPathComponent("import.ready")
+        let current = dir.appendingPathComponent("mail.sqlite")
+        guard fm.fileExists(atPath: ready.path), fm.fileExists(atPath: incoming.path) else { return }
+        if fm.fileExists(atPath: current.path) {
+            let queue = try DatabaseQueue(path: incoming.path)
+            try queue.writeWithoutTransaction { db in  // ATTACH is refused inside a transaction
+                try db.execute(sql: "ATTACH DATABASE ? AS old", arguments: [current.path])
+                try db.inTransaction {
+                    for table in ["outbox", "local_draft", "pending_op"] {
+                        try db.execute(sql: "DELETE FROM \(table)")
+                        try db.execute(sql: "INSERT INTO \(table) SELECT * FROM old.\(table)")
+                    }
+                    return .commit
+                }
+                try db.execute(sql: "DETACH DATABASE old")
+            }
+            try queue.close()
+        }
+        for suffix in ["", "-wal", "-shm"] {
+            try? fm.removeItem(at: dir.appendingPathComponent("mail.sqlite" + suffix))
+        }
+        try fm.moveItem(at: incoming, to: current)
+        try? fm.removeItem(at: ready)
     }
 
     public static func inMemory() throws -> AppDatabase {

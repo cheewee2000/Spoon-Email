@@ -1,4 +1,5 @@
 import XCTest
+import GRDB
 import ImageIO
 @testable import MailCore
 
@@ -733,6 +734,64 @@ final class CoreTests: XCTestCase {
     /// Sending an edited draft deletes it from Gmail, but the history feed
     /// doesn't report that — the local purge has to clear the DRAFT badge,
     /// the Drafts mailbox row, and (for a standalone draft) the thread shell.
+    func testAnImportedDatabaseReplacesTheLocalOneButKeepsWhatWasQueuedHere() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        func make(_ name: String, email: String, queuedThread: String) throws {
+            let db = try AppDatabase(DatabaseQueue(path: dir.appendingPathComponent(name).path))
+            try db.writer.write { db in
+                try Account(id: "acc1", email: email).insert(db)
+                try db.execute(sql: """
+                    INSERT INTO pending_op (accountId, threadId, addLabelIds, removeLabelIds, createdAt, attempts)
+                    VALUES ('acc1', ?, '', 'INBOX', ?, 0)
+                    """, arguments: [queuedThread, Date()])
+            }
+            try db.writer.close()
+        }
+        func state() throws -> [String] {
+            try DatabaseQueue(path: dir.appendingPathComponent("mail.sqlite").path).read { db in
+                try String.fetchAll(db, sql: "SELECT email FROM account UNION ALL SELECT threadId FROM pending_op")
+            }
+        }
+        try make("mail.sqlite", email: "phone@example.com", queuedThread: "archivedOnPhone")
+        try make("import.sqlite", email: "mac@example.com", queuedThread: "archivedOnMac")
+
+        // Still arriving: nothing is touched until the copy is marked whole.
+        try AppDatabase.adoptImport(in: dir)
+        XCTAssertEqual(try state(), ["phone@example.com", "archivedOnPhone"])
+
+        FileManager.default.createFile(atPath: dir.appendingPathComponent("import.ready").path, contents: nil)
+        try AppDatabase.adoptImport(in: dir)
+        XCTAssertEqual(try state(), ["mac@example.com", "archivedOnPhone"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent("import.sqlite").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent("import.ready").path))
+    }
+
+    func testARefusalMarksOnlyThatAccountCrowded() async {
+        let gate = QuotaGate()
+        await gate.noteRefusal(account: "a")
+        let (a, b) = (await gate.crowded(account: "a"), await gate.crowded(account: "b"))
+        XCTAssertTrue(a)
+        XCTAssertFalse(b)
+    }
+
+    func testACatchUpSavesItsPlaceAsItGoes() {
+        typealias C = SyncEngine.HistoryChange
+        // t1 changes again at the end, so it belongs to the newest step;
+        // t3 and t4 share record 30 and must not be split.
+        let changed = [C(recordId: "10", threadId: "t1"), C(recordId: "20", threadId: "t2"),
+                       C(recordId: "30", threadId: "t3"), C(recordId: "30", threadId: "t4"),
+                       C(recordId: "40", threadId: "t5"), C(recordId: "50", threadId: "t1")]
+        XCTAssertEqual(SyncEngine.catchUpSteps(changed, chunk: 2), [
+            .init(threadIds: ["t1", "t5"], checkpoint: nil),        // newest first, nothing saved yet
+            .init(threadIds: ["t4", "t3", "t2"], checkpoint: "30"),  // then the backlog, oldest step first
+        ])
+        XCTAssertEqual(SyncEngine.catchUpSteps(Array(changed.prefix(2)), chunk: 100),
+                       [.init(threadIds: ["t2", "t1"], checkpoint: nil)])
+        XCTAssertEqual(SyncEngine.catchUpSteps([]), [])
+    }
+
     func testPurgeDraftClearsThreadState() async throws {
         let db = try AppDatabase.inMemory()
         try await db.writer.write { db in

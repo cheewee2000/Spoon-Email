@@ -112,7 +112,7 @@ public actor SyncEngine {
         } catch {
             // The status line only has room for "Sync failed"; the reason
             // goes to the system log, where it can be read after the fact.
-            NSLog("Spoon sync failed for %@: %@", account.id, String(String(describing: error).prefix(700)))
+            spoonLog.notice("Sync failed for \(account.id, privacy: .public): \(String(String(describing: error).prefix(700)), privacy: .public)")
             if let e = error as? MailError, e.isAuthFailure {
                 authFailureHandler?(account.id)
                 statusHandler?("Reconnect \(account.email) — Google signed it out")
@@ -142,6 +142,7 @@ public actor SyncEngine {
 
     private func backfill(_ account: Account) async {
         defer { backfillingAccounts.remove(account.id) }
+        if await QuotaGate.shared.crowded(account: account.id) { return }
         let acct = ((try? await db.writer.read { [id = account.id] db in
             try Account.fetchOne(db, key: id)
         }) ?? nil) ?? account
@@ -199,6 +200,7 @@ public actor SyncEngine {
                 cidRepairDone.insert(account.id)
                 continue
             }
+            if await QuotaGate.shared.crowded(account: account.id) { continue }
             statusHandler?("Restoring inline images for \(account.email)…")
             let client = GmailClient(accountId: account.id, tokens: tokens, background: true)
             var failures = 0
@@ -335,6 +337,7 @@ public actor SyncEngine {
         var processed = 0
 
         while true {
+            if await QuotaGate.shared.crowded(account: account.id) { return }
             let page: GThreadList
             do {
                 page = try await client.listThreads(pageToken: pageToken)
@@ -356,7 +359,13 @@ public actor SyncEngine {
                 func addNext(_ group: inout ThrowingTaskGroup<GThread?, Error>) {
                     if let stub = iterator.next() {
                         group.addTask {
-                            try? await client.getThread(stub.id)
+                            do { return try await client.getThread(stub.id) }
+                            catch MailError.http(let code, let body) where code == 403 || code == 429 {
+                                // Refused for spending too fast: fail the
+                                // page so it is redone, rather than move on
+                                // past a thread that was never fetched.
+                                throw MailError.http(code, body)
+                            } catch { return nil }
                         }
                         inFlight += 1
                     }
@@ -402,7 +411,7 @@ public actor SyncEngine {
         guard let startId = account.historyId else { return }  // baseline set by syncAll
         let client = GmailClient(accountId: account.id, tokens: tokens, background: true)
 
-        var changed: [String] = []  // history order: oldest change first
+        var changed: [HistoryChange] = []  // history order: oldest change first
         var newHistoryId: String?
         var pageToken: String?
         do {
@@ -410,10 +419,9 @@ public actor SyncEngine {
                 let page = try await client.listHistory(startHistoryId: startId, pageToken: pageToken)
                 newHistoryId = page.historyId ?? newHistoryId
                 for h in page.history ?? [] {
-                    (h.messagesAdded ?? []).forEach { changed.append($0.message.threadId) }
-                    (h.messagesDeleted ?? []).forEach { changed.append($0.message.threadId) }
-                    (h.labelsAdded ?? []).forEach { changed.append($0.message.threadId) }
-                    (h.labelsRemoved ?? []).forEach { changed.append($0.message.threadId) }
+                    let threads = ((h.messagesAdded ?? []) + (h.messagesDeleted ?? [])).map(\.message.threadId)
+                        + ((h.labelsAdded ?? []) + (h.labelsRemoved ?? [])).map(\.message.threadId)
+                    changed += threads.map { HistoryChange(recordId: h.id ?? "", threadId: $0) }
                 }
                 pageToken = page.nextPageToken
             } while pageToken != nil
@@ -429,13 +437,38 @@ public actor SyncEngine {
             return
         }
 
-        // Latest change first, so mail that just arrived shows before the
-        // backlog of threads another device archived or read.
-        var seen = Set<String>()
-        let threadIds = changed.reversed().filter { seen.insert($0).inserted }
+        // The newest threads are a preview: fetched first so fresh mail shows
+        // at once, but nothing can be saved for them yet, so if they fail
+        // the backlog still gets its turn and they are redone at the end.
+        let steps = Self.catchUpSteps(changed)
+        var redo: CatchUpStep?
+        for (i, step) in steps.enumerated() {
+            do {
+                try await fetchChanged(step.threadIds, client: client, accountId: account.id)
+            } catch where i == 0 && steps.count > 1 {
+                redo = step
+                continue
+            }
+            if let checkpoint = step.checkpoint {
+                try await db.writer.write { [id = account.id] db in
+                    try db.execute(sql: "UPDATE account SET historyId = ? WHERE id = ?",
+                                   arguments: [checkpoint, id])
+                }
+            }
+        }
+        if let redo { try await fetchChanged(redo.threadIds, client: client, accountId: account.id) }
 
-        // Six at a time, as the backfill does: one by one, a few hundred
-        // changed threads took minutes. nil = gone from Gmail.
+        if let newHistoryId {
+            try await db.writer.write { [id = account.id] db in
+                try db.execute(sql: "UPDATE account SET historyId = ?, lastSyncAt = ? WHERE id = ?",
+                               arguments: [newHistoryId, Date(), id])
+            }
+        }
+    }
+
+    /// Six at a time, as the backfill does: one by one, a few hundred
+    /// changed threads took minutes. A thread gone from Gmail goes here too.
+    private func fetchChanged(_ threadIds: [String], client: GmailClient, accountId: String) async throws {
         var arrived: [NewMail] = []
         try await withThrowingTaskGroup(of: (String, GThread?).self) { group in
             var iterator = threadIds.makeIterator()
@@ -449,21 +482,50 @@ public actor SyncEngine {
             for _ in 0..<6 { addNext(&group) }
             while let (id, gThread) = try await group.next() {
                 if let gThread {
-                    arrived += try await store(gThread: gThread, accountId: account.id, detectNewMail: true)
+                    arrived += try await store(gThread: gThread, accountId: accountId, detectNewMail: true)
                 } else {
-                    try await deleteLocalThread(accountId: account.id, threadId: id)
+                    try await deleteLocalThread(accountId: accountId, threadId: id)
                 }
                 addNext(&group)
             }
         }
         if !arrived.isEmpty { newMailHandler?(arrived) }
+    }
 
-        if let newHistoryId {
-            try await db.writer.write { [id = account.id] db in
-                try db.execute(sql: "UPDATE account SET historyId = ?, lastSyncAt = ? WHERE id = ?",
-                               arguments: [newHistoryId, Date(), id])
-            }
+    struct HistoryChange: Equatable { var recordId: String; var threadId: String }
+    /// Threads to fetch, and the history id it is safe to resume from once
+    /// they are stored (nil = none yet).
+    struct CatchUpStep: Equatable { var threadIds: [String]; var checkpoint: String? }
+
+    /// Splits a catch-up so a failure keeps what it finished. It used to be
+    /// all or nothing: the place in the history feed was saved only once
+    /// every changed thread had been fetched, so with days of changes and
+    /// Gmail refusing some requests, one failure threw the lot away and the
+    /// next pass began again from the same spot — for days.
+    ///
+    /// The newest threads go first, so mail that just arrived shows before
+    /// the backlog another device archived or read. The rest follow oldest
+    /// first, because a resume point only covers what lies before it.
+    static func catchUpSteps(_ changed: [HistoryChange], chunk: Int = 25) -> [CatchUpStep] {
+        // Each thread once, where it last changed.
+        var seen = Set<String>()
+        let latest = Array(changed.reversed().filter { seen.insert($0.threadId).inserted }.reversed())
+        var chunks: [ArraySlice<HistoryChange>] = []
+        var start = 0
+        while start < latest.count {
+            var end = min(start + chunk, latest.count)
+            // Threads changed by one record stay together: resuming after
+            // that record would skip whichever of them were left for later.
+            while end < latest.count, latest[end].recordId == latest[end - 1].recordId { end += 1 }
+            chunks.append(latest[start..<end])
+            start = end
         }
+        guard let newest = chunks.popLast() else { return [] }
+        return [CatchUpStep(threadIds: newest.reversed().map(\.threadId), checkpoint: nil)]
+            + chunks.map { c in
+                CatchUpStep(threadIds: c.reversed().map(\.threadId),
+                            checkpoint: c.last!.recordId.isEmpty ? nil : c.last!.recordId)
+            }
     }
 
     // MARK: - Storage

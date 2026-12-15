@@ -52,6 +52,9 @@ public struct GHistoryList: Decodable, Sendable {
 }
 
 public struct GHistory: Decodable, Sendable {
+    /// The mailbox sequence id of this record; a later `history.list` can
+    /// start from it.
+    public let id: String?
     public let messagesAdded: [GMessageWrap]?
     public let messagesDeleted: [GMessageWrap]?
     public let labelsAdded: [GLabelChange]?
