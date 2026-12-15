@@ -68,8 +68,15 @@ public struct GmailClient: Sendable {
             var req = URLRequest(url: url)
             req.httpMethod = method
             req.httpBody = body
-            if body != nil {
+            if let body {
                 req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                // The default 60 s is not enough for a send with attachments
+                // on a slow link: a 9 MB attachment is a 16 MB body, over a
+                // minute at phone-hotspot speeds, and it timed out on every
+                // attempt. Allow for 20 KB/s.
+                // ponytail: messages.send takes raw bytes at its /upload
+                // endpoint, a quarter smaller; switch if big sends stay slow.
+                req.timeoutInterval = max(60, Double(body.count) / 20_000)
             }
             let token = try await tokens.accessToken(for: accountId, forceRefresh: forceRefresh)
             forceRefresh = false

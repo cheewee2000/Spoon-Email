@@ -238,6 +238,21 @@ final class OfflineTests: XCTestCase {
         XCTAssertEqual(summary.failed, 0, "nothing for the user to fix")
     }
 
+    func testASendTheAppQuitInTheMiddleOfIsNotLeftSendingForever() async throws {
+        let db = try AppDatabase.inMemory()
+        try await queue(db, id: "stranded", state: "sending")
+        try await queue(db, id: "waiting", state: "scheduled")
+        let (outbox, _) = onlineOutbox(db)
+
+        await outbox.recoverInterruptedSends()
+
+        let stranded = try await item(db, id: "stranded")
+        XCTAssertEqual(stranded.state, "failed", "shown and retryable, not resent blind")
+        XCTAssertNotNil(stranded.lastError)
+        let waiting = try await item(db, id: "waiting")
+        XCTAssertEqual(waiting.state, "scheduled", "an ordinary queued send is untouched")
+    }
+
     func testARefusalGmailWillRepeatDoesNotSayStillQueued() async throws {
         let db = try AppDatabase.inMemory()
         try await queue(db, id: "q1", state: "sending")

@@ -110,6 +110,9 @@ public actor SyncEngine {
             await refreshDraftThreadsOnce(accountId: acct.id)
             syncSuccessHandler?(acct.id)
         } catch {
+            // The status line only has room for "Sync failed"; the reason
+            // goes to the system log, where it can be read after the fact.
+            NSLog("Spoon sync failed for %@: %@", account.id, String(String(describing: error).prefix(700)))
             if let e = error as? MailError, e.isAuthFailure {
                 authFailureHandler?(account.id)
                 statusHandler?("Reconnect \(account.email) — Google signed it out")

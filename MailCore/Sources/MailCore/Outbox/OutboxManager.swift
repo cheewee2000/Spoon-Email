@@ -68,11 +68,28 @@ public actor OutboxManager {
             Task { await self?.networkReturned() }
         }
         loopTask = Task {
+            await recoverInterruptedSends()
             while !Task.isCancelled {
                 await pump()
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
             }
         }
+    }
+
+    /// A row still `sending` at launch was mid-request when the app last
+    /// quit. `pump` only picks up `scheduled` rows, so it sat there for good,
+    /// counted as "waiting to send" and never tried again. Whether Gmail took
+    /// it before the quit can't be known from here, so it isn't resent on its
+    /// own: it becomes a failed send, where it is shown and can be retried or
+    /// taken back.
+    func recoverInterruptedSends() async {
+        _ = try? await db.writer.write { db in
+            try db.execute(sql: """
+                UPDATE outbox SET state = 'failed', lastError = ? WHERE state = 'sending'
+                """, arguments: ["Interrupted: the app quit while this was sending. "
+                                 + "Check Sent before retrying, it may have gone."])
+        }
+        await publishSummary()
     }
 
     public func stop() {
