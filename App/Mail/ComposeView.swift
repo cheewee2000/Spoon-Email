@@ -105,11 +105,6 @@ struct ComposeView: View {
     /// Set once the message is sent or explicitly saved/closed — the exit
     /// flush must not double-save behind it.
     @State private var closing = false
-    /// The save in flight, if any. Every write to Gmail queues behind it and
-    /// reads the draft ids only once it has reported them — a save that
-    /// started before the previous one returned would otherwise not know the
-    /// draft exists and create a second copy.
-    @State private var saveChain: Task<Void, Never>?
     /// Files dropped on the window, sent as regular (non-inline) attachments.
     @State private var files: [ComposeAttachment] = []
     #if os(iOS)
@@ -355,20 +350,17 @@ struct ComposeView: View {
     /// covers the 30 s tick, the red close button, and the sheet dismissing.
     private func autosaveIfDirty() { save() }
 
-    /// Queues a write of the current content behind any save in flight.
+    /// Writes the current content. Each save reaches the disk at once, even
+    /// with an earlier one still on its way to Gmail, so reopening the draft
+    /// always finds the latest text; DraftPusher keeps the uploads in line.
     /// `force` skips the dirty check (explicit Save draft).
     private func save(force: Bool = false, quiet: Bool = true) {
         guard !closing else { return }
         let fp = fingerprint()
         guard force || fp != savedFingerprint else { return }
         savedFingerprint = fp
-        let content = draft
-        let prev = saveChain
-        saveChain = Task { @MainActor in
-            await prev?.value
-            var snapshot = content
-            snapshot.gmailDraftId = draft.gmailDraftId
-            snapshot.draftMessageId = draft.draftMessageId
+        let snapshot = draft
+        Task { @MainActor in
             if let ids = await model.persistDraft(snapshot, quiet: quiet) {
                 // Feed the ids back so the next write updates in place; the
                 // message id is new after every update.
@@ -680,16 +672,9 @@ struct ComposeView: View {
             return
         }
         closing = true
-        let content = draft
-        let prev = saveChain
-        // Wait for any autosave in flight so the outbox retires the draft
-        // Gmail actually holds, not a message id that's about to go stale.
-        Task { @MainActor in
-            await prev?.value
-            var d = content
-            d.draftMessageId = draft.draftMessageId
-            model.send(draft: d, at: date)
-        }
+        // An autosave may still be uploading. The outbox reads the draft's
+        // Gmail id when it delivers, so the send needn't wait for it.
+        model.send(draft: draft, at: date)
         close()
     }
 

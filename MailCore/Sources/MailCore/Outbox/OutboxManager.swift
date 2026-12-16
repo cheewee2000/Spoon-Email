@@ -236,7 +236,12 @@ public actor OutboxManager {
                     inReplyTo: item.inReplyTo, references: item.references)
                 let client = GmailClient(accountId: item.accountId, tokens: tokens)
                 let sent = try await client.send(raw: raw, threadId: item.threadId)
-                if !item.draftMessageId.isEmpty {
+                // The row knows the draft's current message id; the item's is
+                // from when Send was tapped, and a push may have landed since.
+                let row = (try? await db.localDraft(id: item.localDraftId)) ?? nil
+                let draftMessageId = row.map(\.draftMessageId).flatMap { $0.isEmpty ? nil : $0 }
+                    ?? item.draftMessageId
+                if !draftMessageId.isEmpty {
                     // The send replaced this draft: delete it from Gmail, then
                     // from the local cache. Gmail's history feed doesn't report
                     // draft deletions, so without the local purge the message
@@ -244,9 +249,9 @@ public actor OutboxManager {
                     // If the server delete fails, leave the local row alone so
                     // the two stay in agreement.
                     do {
-                        try await client.deleteDraft(messageId: item.draftMessageId)
+                        try await client.deleteDraft(messageId: draftMessageId)
                         try await db.purgeDraft(accountId: item.accountId,
-                                                messageId: item.draftMessageId)
+                                                messageId: draftMessageId)
                     } catch {}
                 }
                 _ = try? await db.writer.write { db in

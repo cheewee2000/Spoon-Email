@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 #if os(iOS)
+import UIKit
 import WidgetKit
 #endif
 import GRDB
@@ -149,6 +150,10 @@ final class AppModel: ObservableObject {
     /// The push of local drafts to Gmail, serialised so a reconnect and the
     /// periodic flush can't both create a draft from the same row.
     private var draftFlush: Task<Void, Never>?
+    private lazy var draftPusher = DraftPusher(
+        db: db,
+        remote: { [unowned self] in accountStore.client(for: $0) },
+        fromEmail: { [unowned self] in accountEmail($0) })
     /// `local_draft.id`s with a composer currently open on them. The flush
     /// leaves these to the composer's own save chain, which holds the Gmail
     /// ids it needs to update in place rather than duplicate.
@@ -822,6 +827,18 @@ final class AppModel: ObservableObject {
                 : []
             let recipients = AddressList.replyRecipients(
                 to: answering, others: others, me: myEmail)
+            if var d = await unfinishedReply(to: last, in: thread) {
+                if all {
+                    // Reply All on a draft begun as Reply: add who's missing.
+                    var seen = Set(AddressList.split([d.to, d.cc, d.bcc].joined(separator: ","))
+                        .map(AddressList.email(of:)))
+                    let missing = AddressList.unique(recipients.to + recipients.cc, seen: &seen)
+                    d.cc = (AddressList.split(d.cc) + missing).joined(separator: ", ")
+                }
+                draft = d
+                flash("Picked up your unfinished reply")
+                return
+            }
             let to = recipients.to.joined(separator: ", ")
             let cc = recipients.cc.joined(separator: ", ")
             let subject = thread.subject.hasPrefix("Re:") ? thread.subject : "Re: \(thread.subject)"
@@ -929,9 +946,46 @@ final class AppModel: ObservableObject {
         return d
     }
 
+    /// The draft as this device holds it, else rebuilt from Gmail's copy. The
+    /// message on screen can be a version an autosave has since replaced;
+    /// building on that one forked a second draft.
+    private func reopenedDraft(messageId: String, in thread: MailThread) async -> ComposeDraft? {
+        if let row = await draftPusher.localDraft(accountId: thread.accountId, messageId: messageId),
+           let d = composeDraft(from: row) { return d }
+        return await composeDraft(messageId: messageId, in: thread)
+    }
+
+    private func composeDraft(from row: LocalDraft) -> ComposeDraft? {
+        guard let payload = row.decodedPayload else { return nil }
+        var d = ComposeDraft(payload: payload, localId: row.id)
+        d.gmailDraftId = row.gmailDraftId
+        d.draftMessageId = row.draftMessageId
+        return d
+    }
+
+    /// The reply to `message` already under way, whether it was started on
+    /// this device or another one.
+    private func unfinishedReply(to message: Message, in thread: MailThread) async -> ComposeDraft? {
+        if let row = (try? await db.unfinishedReply(
+            accountId: thread.accountId, threadId: thread.id, inReplyTo: message.messageIdHeader)) ?? nil {
+            return composeDraft(from: row)
+        }
+        guard !message.messageIdHeader.isEmpty else { return nil }
+        let found: String? = (try? await db.writer.read { db in
+            try String.fetchOne(db, sql: """
+                SELECT id FROM message
+                WHERE accountId = ? AND threadId = ? AND isDraft = 1
+                  AND instr(referencesHeader, ?) > 0
+                ORDER BY date DESC LIMIT 1
+                """, arguments: [thread.accountId, thread.id, message.messageIdHeader])
+        }) ?? nil
+        guard let found else { return nil }
+        return await reopenedDraft(messageId: found, in: thread)
+    }
+
     func editDraft(messageId: String, in thread: MailThread) {
         Task {
-            if let d = await composeDraft(messageId: messageId, in: thread) { draft = d }
+            if let d = await reopenedDraft(messageId: messageId, in: thread) { draft = d }
         }
     }
 
@@ -969,19 +1023,17 @@ final class AppModel: ObservableObject {
     /// Pushes every draft Gmail is behind on, oldest first.
     ///
     /// Runs on launch, on the link returning, and after a save that couldn't
-    /// reach Gmail. Serialised: two pushes of one row would create two Gmail
-    /// drafts, since the first hasn't reported its id when the second starts.
+    /// reach Gmail. DraftPusher keeps it from doubling a push under way.
     func flushLocalDrafts() {
         guard draftFlush == nil else { return }
         draftFlush = Task { @MainActor in
             defer { draftFlush = nil }
             guard NetworkMonitor.shared.isOnline else { return }
             let pending = (try? await db.localDraftsNeedingPush()) ?? []
-            var pushedAny = false
             for row in pending {
                 // A composer open on this draft pushes its own saves.
                 guard !openComposeDraftIds.contains(row.id) else { continue }
-                guard let payload = row.decodedPayload else {
+                guard row.decodedPayload != nil else {
                     // Undecodable — a payload from a future schema, or a
                     // corrupt row. Leave it on disk rather than lose text,
                     // but stop retrying it every flush.
@@ -989,24 +1041,15 @@ final class AppModel: ObservableObject {
                         id: row.id, error: "Draft could not be read")
                     continue
                 }
-                guard accountStore.accounts.contains(where: { $0.id == payload.accountId }) else {
+                guard accountStore.accounts.contains(where: { $0.id == row.accountId }) else {
                     continue  // account signed out since; its draft waits
                 }
-                let builtFrom = row.updatedAt
-                var d = ComposeDraft(payload: payload, localId: row.id)
-                d.gmailDraftId = row.gmailDraftId
-                d.draftMessageId = row.draftMessageId
-                guard let ids = await pushDraftToGmail(d) else {
+                guard await pushDraft(id: row.id, accountId: row.accountId) != nil else {
                     // Still no good — the next flush (or reconnect) retries.
                     break
                 }
-                try? await db.markLocalDraftPushed(
-                    id: row.id, gmailDraftId: ids.draftId, draftMessageId: ids.messageId,
-                    contentUpdatedAt: builtFrom)
-                pushedAny = true
             }
             await refreshDraftCount()
-            if pushedAny { syncNow() }
         }
     }
 
@@ -1038,13 +1081,10 @@ final class AppModel: ObservableObject {
     }
 
     private func open(localDraft row: LocalDraft) {
-        guard let payload = row.decodedPayload else {
+        guard let d = composeDraft(from: row) else {
             flash("That draft couldn't be read back")
             return
         }
-        var d = ComposeDraft(payload: payload, localId: row.id)
-        d.gmailDraftId = row.gmailDraftId
-        d.draftMessageId = row.draftMessageId
         draft = d
     }
 
@@ -1173,13 +1213,10 @@ final class AppModel: ObservableObject {
             if !quiet { flash("Draft saved on this device — it'll go to Gmail when you're back online") }
             return nil
         }
-        guard let ids = await pushDraftToGmail(d) else {
+        guard let ids = await pushDraft(id: d.localId, accountId: d.accountId) else {
             if !quiet { flash("Draft saved on this device — Gmail couldn't be reached") }
             return nil
         }
-        try? await db.markLocalDraftPushed(id: d.localId, gmailDraftId: ids.draftId,
-                                            draftMessageId: ids.messageId,
-                                            contentUpdatedAt: savedAt)
         await refreshDraftCount()
         if !quiet {
             flash("Draft saved")
@@ -1190,32 +1227,26 @@ final class AppModel: ObservableObject {
 
     /// One attempt to put this content in Gmail's Drafts. nil on any failure;
     /// the caller decides what that means for the local copy.
-    private func pushDraftToGmail(_ d: ComposeDraft) async -> (draftId: String, messageId: String)? {
+    private func pushDraft(id: String, accountId: String) async -> (draftId: String, messageId: String)? {
+        #if os(iOS)
+        // Locking the phone mid-upload used to lose Gmail's answer, and with
+        // it the knowledge that the draft is already there.
+        let app = UIApplication.shared
+        var grace = UIBackgroundTaskIdentifier.invalid
+        grace = app.beginBackgroundTask(withName: "Save draft") {
+            app.endBackgroundTask(grace)
+            grace = .invalid
+        }
+        defer { if grace != .invalid { app.endBackgroundTask(grace) } }
+        #endif
         do {
-            let raw = MimeBuilder.build(
-                fromEmail: accountEmail(d.accountId),
-                to: d.to, cc: d.cc, bcc: d.bcc,
-                subject: d.subject, bodyText: d.body, bodyHTML: d.bodyHTML,
-                quotedText: d.quotedText, quotedHTML: d.quotedHTML,
-                attachments: d.attachments,
-                inReplyTo: d.inReplyTo, references: d.references)
-            let client = accountStore.client(for: d.accountId)
-            var result: (draftId: String, messageId: String)?
-            if !d.gmailDraftId.isEmpty {
-                result = try await client.updateDraft(
-                    draftId: d.gmailDraftId, raw: raw, threadId: d.threadId)
-            }
-            if result == nil, !d.draftMessageId.isEmpty {
-                result = try await client.updateDraft(
-                    messageId: d.draftMessageId, raw: raw, threadId: d.threadId)
-            }
-            if result == nil {
-                result = try await client.createDraft(raw: raw, threadId: d.threadId)
-            }
-            return result
+            let ids = try await draftPusher.push(id: id)
+            // Brings the new version into the list in place of the old one.
+            if ids != nil, !openComposeDraftIds.contains(id) { syncNow() }
+            return ids
         } catch {
             try? await db.recordLocalDraftPushFailure(
-                id: d.localId, error: error.localizedDescription)
+                id: id, error: error.localizedDescription)
             // Offline is not an error the user needs told about — the footer
             // already says so, and the draft is safe locally.
             //
@@ -1229,7 +1260,7 @@ final class AppModel: ObservableObject {
             if SendFailure.disposition(for: error) == .permanent {
                 let mail = error as? MailError
                 if mail?.isAuthFailure == true {
-                    lastError = "Draft saved on this device — \(accountEmail(d.accountId)) needs signing in again before it reaches Gmail"
+                    lastError = "Draft saved on this device — \(accountEmail(accountId)) needs signing in again before it reaches Gmail"
                 } else if case .notConfigured? = mail {
                     lastError = "Draft saved on this device — \(error.localizedDescription)"
                 } else {
@@ -1250,10 +1281,16 @@ final class AppModel: ObservableObject {
             snapshot?.draftMessageId = ""
             // The local copy goes whatever Gmail says: the user discarded
             // this draft, so it must not come back on the next flush.
-            try? await db.deleteLocalDraft(id: LocalDraft.id(forGmailMessage: messageId))
+            let row = await draftPusher.localDraft(accountId: thread.accountId, messageId: messageId)
+            try? await db.deleteLocalDraft(id: row?.id ?? LocalDraft.id(forGmailMessage: messageId))
             await refreshDraftCount()
             do {
                 let client = accountStore.client(for: thread.accountId)
+                // An autosave may have replaced the version on screen.
+                if let live = row?.draftMessageId, !live.isEmpty, live != messageId {
+                    try await client.deleteDraft(messageId: live)
+                    try? await db.purgeDraft(accountId: thread.accountId, messageId: live)
+                }
                 try await client.deleteDraft(messageId: messageId)
                 try? await db.purgeDraft(accountId: thread.accountId, messageId: messageId)
                 if let snapshot = snapshot {
@@ -1277,11 +1314,13 @@ final class AppModel: ObservableObject {
             + "<blockquote class=\"gmail_quote\" type=\"cite\" style=\"border-left:2px solid #ccc;margin:6px 0 0;padding-left:10px\">\(html)</blockquote>"
     }
 
+    /// Drafts last: a reply answers the newest real message, not your own
+    /// half-written answer to it.
     private func lastMessage(in thread: MailThread) -> Message? {
         try? db.writer.read { db in
             try Message.fetchOne(
                 db,
-                sql: "SELECT * FROM message WHERE accountId = ? AND threadId = ? ORDER BY date DESC LIMIT 1",
+                sql: "SELECT * FROM message WHERE accountId = ? AND threadId = ? ORDER BY isDraft, date DESC LIMIT 1",
                 arguments: [thread.accountId, thread.id])
         }
     }

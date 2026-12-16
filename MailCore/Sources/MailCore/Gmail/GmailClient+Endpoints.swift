@@ -162,6 +162,25 @@ public extension GmailClient {
         return (r.id, r.message.id)
     }
 
+    /// The draft carrying this marker header, if Gmail has one.
+    /// ponytail: first page, ten candidates — it is only asked about a draft
+    /// created moments ago; page on if drafts ever number in the hundreds.
+    func findDraft(marker: String, threadId: String?) async throws -> (draftId: String, messageId: String)? {
+        struct DraftList: Decodable { let drafts: [GDraft]? }
+        let list: DraftList = try await get("drafts", query: [.init(name: "maxResults", value: "100")])
+        let candidates = (list.drafts ?? []).filter { threadId == nil || $0.message?.threadId == threadId }
+        for draft in candidates.prefix(10) {
+            guard let messageId = draft.message?.id else { continue }
+            let m: GMessage = try await get("messages/\(messageId)", query: [
+                .init(name: "format", value: "metadata"),
+                .init(name: "metadataHeaders", value: MimeBuilder.draftMarkerHeader)])
+            if MimeParser.header(m.payload, MimeBuilder.draftMarkerHeader) == marker {
+                return (draft.id, messageId)
+            }
+        }
+        return nil
+    }
+
     /// Replaces the content of the draft wrapping `messageId`.
     /// Returns nil if that draft no longer exists (caller should create).
     func updateDraft(messageId: String, raw: Data, threadId: String?) async throws -> (draftId: String, messageId: String)? {

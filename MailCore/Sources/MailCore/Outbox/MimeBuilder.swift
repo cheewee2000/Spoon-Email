@@ -2,12 +2,15 @@ import Foundation
 
 /// Builds RFC 2822 messages for the Gmail send endpoint.
 public enum MimeBuilder {
+    static let draftMarkerHeader = "X-Spoon-Draft"
+
     public static func build(fromEmail: String,
                              to: String, cc: String, bcc: String,
                              subject: String, bodyText: String, bodyHTML: String = "",
                              quotedText: String = "", quotedHTML: String? = nil,
                              attachments: [ComposeAttachment] = [],
                              inReplyTo: String, references: String,
+                             draftMarker: String = "",
                              date: Date = Date()) -> Data {
         let boundary = "sdh-" + UUID().uuidString
         let relatedBoundary = "sdh-rel-" + UUID().uuidString
@@ -24,6 +27,8 @@ public enum MimeBuilder {
         headers.append("Message-ID: <\(UUID().uuidString)@\(messageIDDomain(fromEmail))>")
         if !inReplyTo.isEmpty { headers.append("In-Reply-To: \(inReplyTo)") }
         if !references.isEmpty { headers.append("References: \(references)") }
+        // Drafts only: how a push finds its own draft again (DraftPusher).
+        if !draftMarker.isEmpty { headers.append("\(draftMarkerHeader): \(draftMarker)") }
         headers.append("MIME-Version: 1.0")
         // Nesting, outermost first: multipart/mixed (only with file
         // attachments) > multipart/related (only with inline images, so they

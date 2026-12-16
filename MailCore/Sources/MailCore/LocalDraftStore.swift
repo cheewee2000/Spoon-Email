@@ -113,8 +113,8 @@ public extension AppDatabase {
     /// the previous content isn't valid for this.
     ///
     /// Keeps whatever Gmail ids the row already learned, so a save made while
-    /// offline doesn't forget which server-side draft it is updating. The
-    /// caller may pass newer ids; "" never overwrites a known one.
+    /// offline doesn't forget which server-side draft it is updating. Ids the
+    /// row already has win over the caller's: a composer can be a push behind.
     func saveLocalDraft(id: String, accountId: String, payload: DraftPayload,
                         gmailDraftId: String = "", draftMessageId: String = "",
                         at date: Date = Date()) async throws {
@@ -127,10 +127,10 @@ public extension AppDatabase {
                 ON CONFLICT(id) DO UPDATE SET
                     accountId = excluded.accountId,
                     payload = excluded.payload,
-                    gmailDraftId = CASE WHEN excluded.gmailDraftId = ''
-                        THEN local_draft.gmailDraftId ELSE excluded.gmailDraftId END,
-                    draftMessageId = CASE WHEN excluded.draftMessageId = ''
-                        THEN local_draft.draftMessageId ELSE excluded.draftMessageId END,
+                    gmailDraftId = CASE WHEN local_draft.gmailDraftId = ''
+                        THEN excluded.gmailDraftId ELSE local_draft.gmailDraftId END,
+                    draftMessageId = CASE WHEN local_draft.draftMessageId = ''
+                        THEN excluded.draftMessageId ELSE local_draft.draftMessageId END,
                     updatedAt = excluded.updatedAt,
                     syncedAt = NULL,
                     lastError = NULL
@@ -178,16 +178,63 @@ public extension AppDatabase {
         try await writer.read { db in try LocalDraft.fetchOne(db, key: id) }
     }
 
+    /// The row holding this Gmail draft message.
+    func localDraft(accountId: String, messageId: String) async throws -> LocalDraft? {
+        try await writer.read { db in
+            try LocalDraft
+                .filter(sql: "accountId = ? AND (draftMessageId = ? OR (id = ? AND draftMessageId = ''))",
+                        arguments: [accountId, messageId, LocalDraft.id(forGmailMessage: messageId)])
+                .order(sql: "updatedAt DESC")
+                .fetchOne(db)
+        }
+    }
+
+    /// An unfinished reply to this exact message, so tapping Reply again
+    /// carries on with it instead of starting a second one.
+    ///
+    /// A row outlives its draft when the draft is sent or deleted on another
+    /// device, so a pushed one only counts while its message is still in the
+    /// thread — or was pushed too recently for a sync to have brought it in.
+    func unfinishedReply(accountId: String, threadId: String, inReplyTo: String,
+                         now: Date = Date()) async throws -> LocalDraft? {
+        guard !inReplyTo.isEmpty else { return nil }
+        return try await writer.read { db in
+            try LocalDraft
+                .filter(sql: """
+                    accountId = ?
+                    AND json_extract(payload, '$.threadId') = ?
+                    AND json_extract(payload, '$.inReplyTo') = ?
+                    AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.localDraftId = local_draft.id)
+                    AND (syncedAt IS NULL OR syncedAt > ? OR EXISTS (
+                        SELECT 1 FROM message m WHERE m.accountId = local_draft.accountId
+                          AND m.id = local_draft.draftMessageId AND m.isDraft = 1))
+                    """, arguments: [accountId, threadId, inReplyTo, now.addingTimeInterval(-120)])
+                .order(sql: "updatedAt DESC")
+                .fetchAll(db)
+                .first { $0.decodedPayload?.isEmpty == false }
+        }
+    }
+
+    /// True once a send has taken this draft: it must not go to Drafts too.
+    func isQueuedToSend(localDraftId: String) async throws -> Bool {
+        try await writer.read { db in
+            try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM outbox WHERE localDraftId = ?)",
+                              arguments: [localDraftId]) ?? false
+        }
+    }
+
     /// Drafts whose local content Gmail hasn't accepted, oldest first.
     ///
     /// `quietFor` holds back rows touched in the last few seconds: an open
-    /// composer pushes its own saves, and a flush racing it would create a
-    /// second Gmail draft from half-typed text.
+    /// composer pushes its own saves. One a send has taken is the outbox's.
     func localDraftsNeedingPush(quietFor: TimeInterval = 10,
                                 now: Date = Date()) async throws -> [LocalDraft] {
         try await writer.read { db in
             try LocalDraft
-                .filter(sql: "syncedAt IS NULL AND updatedAt <= ?",
+                .filter(sql: """
+                    syncedAt IS NULL AND updatedAt <= ?
+                    AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.localDraftId = local_draft.id)
+                    """,
                         arguments: [now.addingTimeInterval(-quietFor)])
                 .order(sql: "updatedAt ASC")
                 .fetchAll(db)
